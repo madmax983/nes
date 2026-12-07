@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn compute_gae_handles_empty_transitions() {
         let results = compute_gae(&[], 0.0, 0.99, 0.95);
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [(f32, f32); 0]);
     }
 
     #[test]
