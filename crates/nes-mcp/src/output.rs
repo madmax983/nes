@@ -7,13 +7,24 @@
 //! output chunk without needing to deep-copy the underlying arrays.
 
 use std::cmp;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use nes_core::{AUDIO_CHUNK_SAMPLES, FRAME_HEIGHT, FRAME_RGBA_BYTES, FRAME_WIDTH};
 
 const DEFAULT_WIDTH: u32 = FRAME_WIDTH as u32;
 const DEFAULT_HEIGHT: u32 = FRAME_HEIGHT as u32;
 const DEFAULT_AUDIO_SAMPLE_COUNT: usize = AUDIO_CHUNK_SAMPLES;
+
+/// Largest audio chunk, in samples, that [`publish_audio_with`] accepts.
+///
+/// One NES frame produces about 800 samples; this leaves ample headroom
+/// (over a second at 48 kHz) while keeping a hostile or buggy length such
+/// as `usize::MAX` from overflowing `Vec` capacity (#1518).
+pub const MAX_AUDIO_CHUNK_SAMPLES: usize = 1 << 16;
+
+/// Largest RGBA frame, in bytes, that [`publish_frame`] and
+/// [`publish_frame_with`] accept (a 4096x4096 RGBA image).
+pub const MAX_FRAME_RGBA_BYTES: usize = 4096 * 4096 * 4;
 
 /// Current metadata snapshot of the publisher's output state.
 ///
@@ -118,9 +129,27 @@ struct OutputState {
     height: u32,
     frame_rgba: Arc<Vec<u8>>,
     audio_samples: Arc<Vec<i16>>,
+    /// Recycled back buffers for the `publish_*_with` paths. They are taken
+    /// out of the state before the caller's closure runs, so no user code
+    /// ever runs while the lock is held (#1517).
+    frame_spare: Vec<u8>,
+    audio_spare: Vec<i16>,
 }
 
 impl OutputState {
+    fn initial() -> Self {
+        Self {
+            frame_seq: 0,
+            audio_seq: 0,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            frame_rgba: Arc::new(vec![0; FRAME_RGBA_BYTES]),
+            audio_samples: Arc::new(vec![0; DEFAULT_AUDIO_SAMPLE_COUNT]),
+            frame_spare: Vec::new(),
+            audio_spare: Vec::new(),
+        }
+    }
+
     fn metadata(&self) -> OutputMetadata {
         OutputMetadata {
             frame_seq: self.frame_seq,
@@ -133,16 +162,18 @@ impl OutputState {
 
 fn output_state() -> &'static Mutex<OutputState> {
     static STATE: OnceLock<Mutex<OutputState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        Mutex::new(OutputState {
-            frame_seq: 0,
-            audio_seq: 0,
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-            frame_rgba: Arc::new(vec![0; FRAME_RGBA_BYTES]),
-            audio_samples: Arc::new(vec![0; DEFAULT_AUDIO_SAMPLE_COUNT]),
-        })
-    })
+    STATE.get_or_init(|| Mutex::new(OutputState::initial()))
+}
+
+/// Locks the shared output state, recovering from poisoning.
+///
+/// Recovery is sound because the lock is only ever held for plain field
+/// assignments: no caller-supplied code runs under it, so a panic elsewhere
+/// cannot leave `OutputState` half-updated.
+fn lock_state() -> MutexGuard<'static, OutputState> {
+    output_state()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Returns the current metadata for available frame and audio chunks.
@@ -158,7 +189,7 @@ fn output_state() -> &'static Mutex<OutputState> {
 /// ```
 #[must_use]
 pub fn latest_output_metadata() -> OutputMetadata {
-    output_state().lock().expect("output state lock").metadata()
+    lock_state().metadata()
 }
 
 /// Updates the globally shared output state with a new video frame.
@@ -185,34 +216,56 @@ pub fn publish_frame(width: u32, height: u32, rgba: Vec<u8>) {
         return;
     }
 
-    let mut state = output_state().lock().expect("output state lock");
+    let mut state = lock_state();
     state.frame_seq = state.frame_seq.saturating_add(1);
     state.width = width;
     state.height = height;
     state.frame_rgba = Arc::new(rgba);
 }
 
-/// Updates the globally shared output state with a new video frame by modifying the existing allocation.
-pub fn publish_frame_with<F>(width: u32, height: u32, f: F)
+/// Publishes a new video frame that `f` renders into a recycled buffer.
+///
+/// The buffer is `width * height * 4` bytes and zero-filled before `f` runs.
+/// `f` runs without the output lock held, so it may call [`frame_chunk`],
+/// [`audio_chunk`] or any other output function. If `f` panics nothing is
+/// published and the output state stays usable.
+///
+/// Returns `false`, without calling `f`, when the dimensions overflow or the
+/// frame would exceed [`MAX_FRAME_RGBA_BYTES`].
+///
+/// ## Examples
+///
+/// ```
+/// use nes_mcp::{frame_chunk, latest_output_metadata, publish_frame_with};
+///
+/// assert!(publish_frame_with(256, 240, |rgba| rgba[0] = 0xFF));
+/// let seq = latest_output_metadata().frame_seq;
+/// assert!(frame_chunk(seq).is_some());
+/// assert!(!publish_frame_with(u32::MAX, u32::MAX, |_| unreachable!()));
+/// ```
+pub fn publish_frame_with<F>(width: u32, height: u32, f: F) -> bool
 where
     F: FnOnce(&mut [u8]),
 {
     let Some(expected_len) = expected_frame_len(width, height) else {
-        return;
+        return false;
     };
 
-    let mut state = output_state().lock().expect("output state lock");
-    let buffer = Arc::make_mut(&mut state.frame_rgba);
+    let mut buffer = std::mem::take(&mut lock_state().frame_spare);
+    buffer.clear();
+    buffer.resize(expected_len, 0);
 
-    if buffer.len() != expected_len {
-        buffer.resize(expected_len, 0);
-    }
+    f(&mut buffer);
 
-    f(buffer);
-
+    let mut state = lock_state();
+    let previous = std::mem::replace(&mut state.frame_rgba, Arc::new(buffer));
     state.frame_seq = state.frame_seq.saturating_add(1);
     state.width = width;
     state.height = height;
+    if let Ok(spare) = Arc::try_unwrap(previous) {
+        state.frame_spare = spare;
+    }
+    true
 }
 
 /// Updates the globally shared output state with a new audio chunk.
@@ -231,26 +284,53 @@ where
 /// assert!(meta.audio_seq > 0);
 /// ```
 pub fn publish_audio(samples: Vec<i16>) {
-    let mut state = output_state().lock().expect("output state lock");
+    let mut state = lock_state();
     state.audio_seq = state.audio_seq.saturating_add(1);
     state.audio_samples = Arc::new(samples);
 }
 
-/// Updates the globally shared output state with a new audio chunk by modifying the existing allocation.
-pub fn publish_audio_with<F>(len: usize, f: F)
+/// Publishes a new audio chunk of `len` samples that `f` fills in a
+/// recycled buffer.
+///
+/// The buffer is zero-filled before `f` runs. `f` runs without the output
+/// lock held, so it may call [`audio_chunk`], [`frame_chunk`] or any other
+/// output function. If `f` panics nothing is published and the output state
+/// stays usable.
+///
+/// Returns `false`, without calling `f`, when `len` exceeds
+/// [`MAX_AUDIO_CHUNK_SAMPLES`].
+///
+/// ## Examples
+///
+/// ```
+/// use nes_mcp::{audio_chunk, latest_output_metadata, publish_audio_with};
+///
+/// assert!(publish_audio_with(735, |samples| samples[0] = 42));
+/// let seq = latest_output_metadata().audio_seq;
+/// assert!(audio_chunk(seq).is_some());
+/// assert!(!publish_audio_with(usize::MAX, |_| unreachable!()));
+/// ```
+pub fn publish_audio_with<F>(len: usize, f: F) -> bool
 where
     F: FnOnce(&mut [i16]),
 {
-    let mut state = output_state().lock().expect("output state lock");
-    let buffer = Arc::make_mut(&mut state.audio_samples);
-
-    if buffer.len() != len {
-        buffer.resize(len, 0);
+    if len > MAX_AUDIO_CHUNK_SAMPLES {
+        return false;
     }
 
-    f(buffer);
+    let mut buffer = std::mem::take(&mut lock_state().audio_spare);
+    buffer.clear();
+    buffer.resize(len, 0);
 
+    f(&mut buffer);
+
+    let mut state = lock_state();
+    let previous = std::mem::replace(&mut state.audio_samples, Arc::new(buffer));
     state.audio_seq = state.audio_seq.saturating_add(1);
+    if let Ok(spare) = Arc::try_unwrap(previous) {
+        state.audio_spare = spare;
+    }
+    true
 }
 
 /// Retrieves a reference-counted view of the requested frame sequence.
@@ -270,7 +350,7 @@ where
 /// ```
 #[must_use]
 pub fn frame_chunk(requested_seq: u64) -> Option<FrameChunk> {
-    let mut state = output_state().lock().expect("output state lock");
+    let mut state = lock_state();
     state.frame_seq = cmp::max(state.frame_seq, requested_seq);
 
     Some(FrameChunk {
@@ -296,7 +376,7 @@ pub fn frame_chunk(requested_seq: u64) -> Option<FrameChunk> {
 /// ```
 #[must_use]
 pub fn audio_chunk(requested_seq: u64) -> Option<AudioChunk> {
-    let mut state = output_state().lock().expect("output state lock");
+    let mut state = lock_state();
     state.audio_seq = cmp::max(state.audio_seq, requested_seq);
 
     Some(AudioChunk {
@@ -308,7 +388,8 @@ pub fn audio_chunk(requested_seq: u64) -> Option<AudioChunk> {
 fn expected_frame_len(width: u32, height: u32) -> Option<usize> {
     let width = usize::try_from(width).ok()?;
     let height = usize::try_from(height).ok()?;
-    width.checked_mul(height)?.checked_mul(4)
+    let len = width.checked_mul(height)?.checked_mul(4)?;
+    (len <= MAX_FRAME_RGBA_BYTES).then_some(len)
 }
 
 #[cfg(test)]
@@ -317,18 +398,9 @@ pub(crate) fn reset_output_state_for_test() -> std::sync::MutexGuard<'static, ()
     let guard = TEST_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
-        .expect("output test lock");
+        .unwrap_or_else(PoisonError::into_inner);
 
-    let mut state = output_state().lock().expect("output state lock");
-    *state = OutputState {
-        frame_seq: 0,
-        audio_seq: 0,
-        width: DEFAULT_WIDTH,
-        height: DEFAULT_HEIGHT,
-        frame_rgba: Arc::new(vec![0; FRAME_RGBA_BYTES]),
-        audio_samples: Arc::new(vec![0; DEFAULT_AUDIO_SAMPLE_COUNT]),
-    };
-    drop(state);
+    *lock_state() = OutputState::initial();
 
     guard
 }

@@ -385,44 +385,57 @@ fn read_line_bounded(
     line: &mut String,
     limit: usize,
 ) -> Result<usize, std::io::Error> {
-    let mut total_read = 0;
+    // Collect raw bytes first and decode once at the end. Decoding each
+    // `fill_buf` chunk separately would split multi-byte characters across
+    // chunk edges, and lossy decoding expands every invalid byte into a
+    // 3-byte U+FFFD, which broke the `line.len() <= limit` guarantee (#1519).
+    let mut bytes: Vec<u8> = Vec::with_capacity(limit.min(4096));
     loop {
         let (done, used) = {
             let available = reader.fill_buf()?;
             if available.is_empty() {
-                return Ok(total_read);
+                break;
             }
-
-            let mut newline_idx = None;
-            let mut check_len = available.len();
-            if total_read + check_len > limit {
-                check_len = limit - total_read;
-            }
-
-            for (i, &b) in available[..check_len].iter().enumerate() {
-                if b == b'\n' {
-                    newline_idx = Some(i);
-                    break;
-                }
-            }
-
-            if let Some(idx) = newline_idx {
-                let bytes = &available[..=idx];
-                line.push_str(&String::from_utf8_lossy(bytes));
+            // Same arithmetic as `take_len` in nes-proof/src/bounded_read.rs:
+            // `bytes.len() + check_len <= limit` always holds.
+            let check_len = available.len().min(limit - bytes.len());
+            let chunk = &available[..check_len];
+            if let Some(idx) = chunk.iter().position(|&b| b == b'\n') {
+                bytes.extend_from_slice(&chunk[..=idx]);
                 (true, idx + 1)
             } else {
-                let bytes = &available[..check_len];
-                line.push_str(&String::from_utf8_lossy(bytes));
-                (total_read + check_len >= limit, check_len)
+                bytes.extend_from_slice(chunk);
+                (bytes.len() >= limit, check_len)
             }
         };
-
         reader.consume(used);
-        total_read += used;
         if done {
-            return Ok(total_read);
+            break;
         }
     }
+
+    let total_read = bytes.len();
+    let truncated = total_read >= limit && bytes.last() != Some(&b'\n');
+    match String::from_utf8(bytes) {
+        Ok(text) => line.push_str(&text),
+        Err(err) => {
+            let utf8 = err.utf8_error();
+            // A multi-byte character cut in half by the byte limit is not an
+            // encoding error; keep the valid prefix. Anything else is.
+            if truncated && utf8.error_len().is_none() {
+                let bytes = err.into_bytes();
+                let valid = std::str::from_utf8(&bytes[..utf8.valid_up_to()])
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                line.push_str(valid);
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("client message is not valid UTF-8: {utf8}"),
+                ));
+            }
+        }
+    }
+    Ok(total_read)
 }
 
 #[cfg(test)]
@@ -1057,6 +1070,66 @@ mod tests {
         let bytes = super::read_line_bounded(&mut reader, &mut line, 100).unwrap();
         assert_eq!(bytes, 5);
         assert_eq!(line, "hello");
+    }
+
+    #[test]
+    fn read_line_bounded_rejects_invalid_utf8_instead_of_expanding_it() {
+        // Regression for #1519: 0x80 bytes used to expand 3x via lossy decoding.
+        let limit = 1_048_576;
+        let data = vec![0x80u8; limit];
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(&data));
+        let mut line = String::new();
+        let err = super::read_line_bounded(&mut reader, &mut line, limit).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(line.len() <= limit);
+    }
+
+    #[test]
+    fn read_line_bounded_keeps_multibyte_chars_split_across_buffer_fills() {
+        // A 2-byte BufReader forces every 3-byte character across a chunk edge.
+        let text = "\u{2603}\u{2603}\u{2603}\n";
+        let mut reader =
+            std::io::BufReader::with_capacity(2, std::io::Cursor::new(text.as_bytes()));
+        let mut line = String::new();
+        let bytes = super::read_line_bounded(&mut reader, &mut line, 100).unwrap();
+        assert_eq!(bytes, text.len());
+        assert_eq!(line, text);
+    }
+
+    #[test]
+    fn read_line_bounded_drops_char_cut_by_limit() {
+        let text = "ab\u{2603}\n";
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(text.as_bytes()));
+        let mut line = String::new();
+        let bytes = super::read_line_bounded(&mut reader, &mut line, 3).unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(line, "ab");
+    }
+
+    #[test]
+    fn read_line_bounded_rejects_truncated_char_at_eof() {
+        let data = [b'a', 0xE2, 0x98];
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(&data[..]));
+        let mut line = String::new();
+        let err = super::read_line_bounded(&mut reader, &mut line, 100).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn read_line_bounded_never_exceeds_limit(
+            data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+            limit in 1usize..256,
+            cap in 1usize..64,
+        ) {
+            let mut reader = std::io::BufReader::with_capacity(cap, std::io::Cursor::new(&data));
+            let mut line = String::new();
+            if let Ok(bytes) = super::read_line_bounded(&mut reader, &mut line, limit) {
+                proptest::prop_assert!(bytes <= limit);
+                proptest::prop_assert!(line.len() <= bytes);
+            }
+            proptest::prop_assert!(line.len() <= limit);
+        }
     }
 
     #[test]

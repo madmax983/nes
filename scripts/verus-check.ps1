@@ -16,7 +16,9 @@ $proofFiles = @(
     (Join-Path $repoRoot "crates/nes-proof/src/cpu_opcode_subset.rs"),
     (Join-Path $repoRoot "crates/nes-proof/src/bus_map.rs"),
     (Join-Path $repoRoot "crates/nes-proof/src/mapper_nrom_uxrom.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/mapper_mmc1.rs")
+    (Join-Path $repoRoot "crates/nes-proof/src/mapper_mmc1.rs"),
+    (Join-Path $repoRoot "crates/nes-proof/src/ppu_addr.rs"),
+    (Join-Path $repoRoot "crates/nes-proof/src/bounded_read.rs")
 )
 
 foreach ($file in $proofFiles) {
