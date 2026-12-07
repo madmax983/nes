@@ -5,7 +5,7 @@
 
 ## ❓ So What? (Business Problem)
 **What business problem does this solve?**
-Currently, users attempting to launch the emulator for the first time via `cargo run` encounter a hard crash: `failed to read config './nes.toml': No such file or directory`. This is a terrible first impression and creates an immediate onboarding friction point, as highlighted by our UX testing (`ECHO_REPORT.md`). The user is forced to read documentation and manually copy `nes.example.toml` before they can see the product. By automatically generating a default configuration when missing, we ensure a seamless, zero-friction "Time to First Play", reducing user drop-off and frustration.
+Currently, users attempting to launch the emulator for the first time via `cargo run` encounter a hard crash: `failed to read config './nes.toml': No such file or directory`. This is a terrible first impression and creates an immediate onboarding friction point, as highlighted by our UX testing. The user is forced to read documentation and manually copy `nes.example.toml` before they can see the product. By automatically generating a default configuration when missing, we ensure a seamless, zero-friction "Time to First Play", reducing user drop-off and frustration.
 
 ## 📊 Success Metrics
 - **Onboarding Success:** 100% of fresh clones successfully boot to the UI without requiring the user to manually create `nes.toml`.
