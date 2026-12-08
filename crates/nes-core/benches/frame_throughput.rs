@@ -55,6 +55,25 @@ fn step_frame_warm(bencher: divan::Bencher) {
     });
 }
 
+/// In-repo homebrew ROM (built by `nes-test-harness`'s `build_homebrew_rom`).
+/// Unlike the NOP loop it turns rendering on, so it exercises background and
+/// sprite fetches the way a real game does. Use this one when judging
+/// compiler-flag or profile changes.
+const HOMEBREW_ROM: &[u8] = include_bytes!("../../../roms/homebrew/homebrew.nes");
+
+#[divan::bench]
+fn homebrew_rom_frame_warm(bencher: divan::Bencher) {
+    let mut core = NesCore::new();
+    core.load_ines_rom(HOMEBREW_ROM).unwrap();
+    // Get past reset and PPU warm-up so samples measure steady-state frames.
+    for _ in 0..120 {
+        core.execute(Command::StepFrame).unwrap();
+    }
+    bencher.bench_local(|| {
+        core.execute(Command::StepFrame).unwrap();
+    });
+}
+
 /// Scanline throughput — one 341-dot scanline.
 ///
 /// Isolates per-scanline work (sprite evaluation, overflow check)
