@@ -66,6 +66,28 @@ pub fn write_sprite_stress_rom(path: &Path) -> Result<(), String> {
     std::fs::write(path, rom).map_err(|err| format!("failed to write '{}': {err}", path.display()))
 }
 
+/// Command-line entry for the `build_sprite_stress_rom` binary: parses
+/// `[--out <path>]`, writes the ROM and returns the path written.
+///
+/// # Errors
+///
+/// Returns a usage message for unknown arguments, or the write error.
+pub fn run_sprite_stress_cli<I>(args: I) -> Result<PathBuf, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
+    let mut out = default_sprite_stress_rom_path();
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), args.next()) {
+            ("--out", Some(path)) => out = PathBuf::from(path),
+            _ => return Err("Usage: build_sprite_stress_rom [--out <path>]".to_owned()),
+        }
+    }
+    write_sprite_stress_rom(&out)?;
+    Ok(out)
+}
+
 /// Eight distinct 2-bit tiles, repeated in both pattern tables (the second
 /// copy inverted) so swapping tables changes what is drawn.
 fn stress_chr() -> Vec<u8> {
@@ -305,6 +327,36 @@ mod tests {
         assert_eq!(&rom[0..4], b"NES\x1A");
         assert_eq!(rom[5], 1, "one 8 KiB CHR bank");
         assert_eq!(rom[6] >> 4, 0, "mapper 0");
+    }
+
+    #[test]
+    fn cli_writes_rom_to_out_path_and_creates_parents() {
+        let dir = std::env::temp_dir().join(format!("nes_stress_rom_{}", std::process::id()));
+        let out = dir.join("nested").join("stress.nes");
+        let written = run_sprite_stress_cli(["--out".to_owned(), out.display().to_string()])
+            .expect("CLI should write the ROM");
+        assert_eq!(written, out);
+        assert_eq!(
+            std::fs::read(&out).expect("ROM written"),
+            build_sprite_stress_rom().expect("ROM builds")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_or_incomplete_arguments() {
+        assert!(run_sprite_stress_cli(["--bogus".to_owned()]).is_err());
+        assert!(run_sprite_stress_cli(["--out".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn write_reports_unwritable_path() {
+        // A path under an existing file can't be created.
+        let file = std::env::temp_dir().join(format!("nes_stress_file_{}", std::process::id()));
+        std::fs::write(&file, b"x").expect("temp file");
+        let err = write_sprite_stress_rom(&file.join("sub").join("rom.nes"));
+        assert!(err.is_err());
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

@@ -33,7 +33,8 @@ mod sprite_stress;
 pub use homebrew::{build_homebrew_rom, default_homebrew_rom_path, write_homebrew_rom};
 pub use rom_paths::*;
 pub use sprite_stress::{
-    build_sprite_stress_rom, default_sprite_stress_rom_path, write_sprite_stress_rom,
+    build_sprite_stress_rom, default_sprite_stress_rom_path, run_sprite_stress_cli,
+    write_sprite_stress_rom,
 };
 
 use nes_core::{Command, CoreError, NesCore, cpu::CpuBusAccessKind};
