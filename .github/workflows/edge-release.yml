@@ -1,0 +1,193 @@
+name: Edge release
+
+# Rolling "edge" pre-release: every push to trunk rebuilds the user-facing
+# binaries for Linux, Windows and macOS (arm64 + x86_64) and replaces the
+# assets on the `edge` GitHub release, together with SHA-256 checksums.
+#
+# Pull requests that touch this file run the build matrix only (artifacts are
+# uploaded to the run, nothing is published), so changes to the release
+# pipeline are proven before they land on trunk.
+
+on:
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/edge-release.yml
+
+permissions:
+  contents: read
+
+# Never let two edge publishes race; a newer trunk push supersedes an older one.
+concurrency:
+  group: edge-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Shipped binaries. `run_macro` and the nes-ai / test-harness bins are
+  # developer tools and stay out of the release.
+  BINS: nes-desktop nes-tui nes-mcp nes-relay
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04 # older glibc so the binary runs on more distros
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest # cross-compiled from the arm64 runner
+            archive: tar.gz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+          cache-key: edge-${{ matrix.target }}
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          bin_args=()
+          for b in $BINS; do bin_args+=(--bin "$b"); done
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p nes-desktop -p nes-tui -p nes-mcp -p nes-relay \
+            --features nes-desktop/mcp-host \
+            "${bin_args[@]}"
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          name="nes-edge-${{ matrix.target }}"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          ext=""
+          [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          for b in $BINS; do
+            cp "target/${{ matrix.target }}/release/$b$ext" "$stage/"
+          done
+          cp README.md nes.example.toml "$stage/"
+          cp -r config "$stage/config"
+          echo "${GITHUB_SHA}" > "$stage/COMMIT"
+
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "$name.zip" "$name" >/dev/null
+            asset="$name.zip"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            asset="$name.tar.gz"
+          fi
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          ls -l "$asset"
+
+      - name: Smoke test
+        # The x86_64 macOS build is cross-compiled; only run binaries natively.
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          ext=""
+          [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          out="$(dist/nes-edge-${{ matrix.target }}/nes-relay$ext --help 2>&1 || true)"
+          echo "$out"
+          grep -q "Usage: nes-relay" <<<"$out"
+
+      - name: Verify architecture
+        if: runner.os == 'macOS'
+        run: |
+          file dist/nes-edge-${{ matrix.target }}/nes-desktop
+          lipo -archs dist/nes-edge-${{ matrix.target }}/nes-desktop | grep -q "$(echo '${{ matrix.target }}' | cut -d- -f1 | sed 's/aarch64/arm64/')"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.asset }}
+          path: dist/${{ steps.package.outputs.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish edge release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum nes-edge-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 4
+          sha256sum -c SHA256SUMS.txt
+
+      # Everything above also runs on pull requests as a dry run; only trunk
+      # (push or manual dispatch) touches the tag and the release.
+      - name: Move the edge tag to this commit
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+        run: |
+          git tag -f edge "$GITHUB_SHA"
+          git push -f origin refs/tags/edge
+
+      - name: Publish release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/trunk'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          short="${GITHUB_SHA::7}"
+          notes="Rolling build of \`trunk\` at ${GITHUB_SHA} ($(date -u +%Y-%m-%dT%H:%MZ)).
+
+          Unsigned development binaries, rebuilt on every push to trunk. macOS builds are not notarized: run \`xattr -d com.apple.quarantine <binary>\` after extracting. Verify downloads against \`SHA256SUMS.txt\`."
+
+          if gh release view edge >/dev/null 2>&1; then
+            gh release edit edge --prerelease --title "Edge ($short)" --notes "$notes"
+          else
+            gh release create edge --prerelease --title "Edge ($short)" --notes "$notes" --verify-tag
+          fi
+
+          gh release upload edge dist/* --clobber
+
+          # Drop assets left over from older layouts so the release only
+          # carries what this run built.
+          keep="$(cd dist && ls)"
+          gh release view edge --json assets --jq '.assets[].name' | while read -r a; do
+            if ! grep -qxF "$a" <<<"$keep"; then
+              echo "Removing stale asset $a"
+              gh release delete-asset edge "$a" --yes
+            fi
+          done
