@@ -35,4 +35,6 @@ debug = false
 # panic = "abort" and target-cpu = x86-64-v3/native were each measured against
 # the homebrew-ROM and NOP-loop frame benches and none gave a gain that held up
 # across runs: all landed within about +/-5% and flipped sign between harnesses.
-# See ADR 0005 before adding any.
+# See ADR 0005 before adding any. Callgrind instruction counts agree (ADR 0007).
+# The option that does pay off is PGO: release binaries on the edge channel
+# are built with scripts/pgo-build.sh.

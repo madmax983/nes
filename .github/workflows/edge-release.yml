@@ -60,6 +60,7 @@ jobs:
         with:
           toolchain: stable
           target: ${{ matrix.target }}
+          components: llvm-tools # llvm-profdata for the PGO build
           cache-key: edge-${{ matrix.target }}
 
       - name: Install Linux system dependencies
@@ -68,14 +69,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libasound2-dev libudev-dev
 
-      - name: Build release binaries
+      - name: Install Rosetta 2
+        # The x86_64 macOS PGO trainer is cross-built on the arm64 runner and
+        # has to run there to record its profile.
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: Build release binaries (profile-guided)
+        # Instrumented build, training run on the in-repo ROMs, then the real
+        # build with the profile; fails if the PGO binary's emulator output
+        # differs from the instrumented one. See ADR 0007.
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           bin_args=()
           for b in $BINS; do bin_args+=(--bin "$b"); done
-          cargo build --release --locked --target "${{ matrix.target }}" \
+          scripts/pgo-build.sh --target "${{ matrix.target }}" -- --locked \
             -p nes-desktop -p nes-tui -p nes-mcp -p nes-relay \
             --features nes-desktop/mcp-host \
             "${bin_args[@]}"
