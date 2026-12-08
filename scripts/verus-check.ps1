@@ -1,33 +1,46 @@
+# Verify every Verus proof file in crates/nes-proof/src (local Windows runs).
+#
+# CI runs the same check on Linux via scripts/verus-check.sh with a pinned
+# Verus release (see the `verus` job in .github/workflows/ci.yml). Every
+# `*.rs` file except lib.rs is a standalone Verus crate root, so new proofs
+# are picked up without editing this script.
+param(
+    [string]$Verus = $env:VERUS
+)
+
 $ErrorActionPreference = "Stop"
 
-$verus = "verus"
-
-try {
-    Get-Command $verus -ErrorAction Stop > $null
-} catch {
-    Write-Host "Verus not found, skipping checks."
-    exit 0
+$candidates = @($Verus, "verus", (Join-Path $env:USERPROFILE "verus\verus.exe")) | Where-Object { $_ }
+$resolved = $null
+foreach ($candidate in $candidates) {
+    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+    if ($cmd) { $resolved = $cmd.Source; break }
+}
+if (-not $resolved) {
+    Write-Error "Verus not found. Put verus on PATH, set VERUS, or pass -Verus <path>."
+    exit 1
 }
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$proofFiles = @(
-    (Join-Path $repoRoot "crates/nes-proof/src/cpu_model.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/status_flags.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/cpu_opcode_subset.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/bus_map.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/mapper_nrom_uxrom.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/mapper_mmc1.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/ppu_addr.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/bounded_read.rs"),
-    (Join-Path $repoRoot "crates/nes-proof/src/macro_budget.rs")
-)
+$proofFiles = Get-ChildItem (Join-Path $repoRoot "crates/nes-proof/src") -Filter *.rs |
+    Where-Object { $_.Name -ne "lib.rs" } |
+    Sort-Object Name
 
-foreach ($file in $proofFiles) {
-    Write-Host "[verus] checking $file"
-    & $verus $file
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
-    }
+if ($proofFiles.Count -eq 0) {
+    Write-Error "No proof files found in crates/nes-proof/src."
+    exit 1
 }
 
-Write-Host "All Verus checks passed."
+$failed = @()
+foreach ($file in $proofFiles) {
+    Write-Host "[verus] checking $($file.Name)"
+    & $resolved $file.FullName
+    if ($LASTEXITCODE -ne 0) { $failed += $file.Name }
+}
+
+if ($failed.Count -ne 0) {
+    Write-Error "Verus failed on $($failed.Count) of $($proofFiles.Count) file(s): $($failed -join ', ')"
+    exit 1
+}
+
+Write-Host "All $($proofFiles.Count) Verus proof files verified."
