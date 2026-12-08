@@ -1735,7 +1735,7 @@ impl Ppu {
         let scanline = usize::from(scanline);
         let sprite_height = usize::from(sprite_height);
         let mut cache = SpriteSlotCache::default();
-        for (sprite_index, entry) in (0_u8..).zip(self.oam.chunks_exact(4)) {
+        for (sprite_index, entry) in (0_u8..).zip(self.oam.as_chunks::<4>().0) {
             let sprite_y = usize::from(entry[0]) + 1;
             if scanline < sprite_y || scanline >= sprite_y + sprite_height {
                 continue;
