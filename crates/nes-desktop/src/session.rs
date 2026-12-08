@@ -1,6 +1,6 @@
 use crossterm::style::{Color, Stylize};
+use nes_core::file_io::{MAX_ROM_FILE_BYTES, read_file_capped};
 use nes_core::{NesCore, RomLoadInfo};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use nes_desktop::manual_state::{
@@ -44,7 +44,7 @@ pub(crate) fn load_rom_session(
     rom_path: &Path,
     cheats: &SessionCheats,
 ) -> Result<LoadedRomSession, String> {
-    let rom_bytes = fs::read(rom_path)
+    let rom_bytes = read_file_capped(rom_path, MAX_ROM_FILE_BYTES)
         .map_err(|err| format_rom_read_error(&rom_path.display().to_string(), &err))?;
     core.clear_cheat_codes();
     let info = core

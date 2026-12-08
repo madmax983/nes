@@ -3,7 +3,6 @@ use proptest::prelude::*;
 
 proptest! {
     #[test]
-    #[ignore = "havoc target"]
     fn havoc_encode_bmp_panics_on_small_buffer(
         width in 1usize..100,
         height in 1usize..100,

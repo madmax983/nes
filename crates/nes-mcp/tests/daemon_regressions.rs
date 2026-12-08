@@ -1,16 +1,19 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Regression: this test used to assert the daemon *crashed* on an
+/// 18-exabyte `Content-Length`, so CI stayed green whether the daemon aborted
+/// on a capacity overflow or failed cleanly. It now pins the clean failure:
+/// a protocol error on stderr and exit code 1, not a signal or abort.
 #[test]
-fn havoc_crash_mcp_daemon_oom() {
+fn regression_daemon_rejects_huge_content_length_cleanly() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nes-mcp"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn nes-mcp daemon");
 
-    // The Kill Switch: The payload tells the MCP daemon to allocate
-    // 18.44 Exabytes of memory for a JSON-RPC request.
     let payload = "Content-Length: 18446744073709551615\r\n\r\n";
     {
         let stdin = child.stdin.as_mut().expect("child stdin");
@@ -21,13 +24,16 @@ fn havoc_crash_mcp_daemon_oom() {
     }
     drop(child.stdin.take());
 
-    let status = child.wait().expect("wait on daemon");
-
-    // The daemon should crash from capacity overflow, leading to an aborted/failed exit status.
-    // If it survives (status.success() == true), then Havoc failed.
+    let output = child.wait_with_output().expect("wait on daemon");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "daemon must exit with code 1, not crash; stderr: {stderr}"
+    );
     assert!(
-        !status.success(),
-        "Daemon survived the OOM attack. This should not happen."
+        stderr.contains("exceeds maximum allowed size"),
+        "daemon must report the size limit; stderr: {stderr}"
     );
 }
 

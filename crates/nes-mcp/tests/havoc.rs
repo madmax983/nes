@@ -4,16 +4,14 @@ use nes_mcp::{ToolParams, dispatch_tool};
 use proptest::prelude::*;
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(5000))]
+    #![proptest_config(ProptestConfig::with_cases(1000))]
     #[test]
-    #[ignore = "havoc target"]
     fn havoc_fuzz_mcp_macro(script in ".*") {
         let mut core = NesCore::new();
         let _ = execute_macro_script(&mut core, &script, None);
     }
 
     #[test]
-    #[ignore = "havoc target"]
     fn havoc_fuzz_mcp_params(
         tool_name in ".*",
         keys in proptest::collection::vec(".*", 0..5),

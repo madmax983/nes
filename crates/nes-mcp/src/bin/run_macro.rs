@@ -4,6 +4,7 @@
 //! against a ROM using the `nes_mcp` macro engine. Useful for debugging
 //! automated tool interactions outside of an active MCP session.
 
+use nes_core::file_io::{MAX_ROM_FILE_BYTES, read_file_capped};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -70,7 +71,8 @@ fn format_script_read_error(script_path: &str, err: &std::io::Error) -> String {
 }
 
 fn run(rom_path: &str, script_path: &str) -> Result<(), String> {
-    let rom_bytes = fs::read(rom_path).map_err(|err| format_rom_read_error(rom_path, &err))?;
+    let rom_bytes = read_file_capped(rom_path, MAX_ROM_FILE_BYTES)
+        .map_err(|err| format_rom_read_error(rom_path, &err))?;
     let script_content = fs::read_to_string(script_path)
         .map_err(|err| format_script_read_error(script_path, &err))?;
 

@@ -53,13 +53,70 @@ pub fn diff_array(before: &[u8], after: &[u8]) -> Vec<ArrayDelta> {
     deltas
 }
 
-/// Apply a set of [`ArrayDelta`]s to a mutable byte slice in-place.
-pub fn apply_deltas(target: &mut [u8], deltas: &[ArrayDelta]) {
-    for d in deltas {
-        let start = d.offset as usize;
-        let end = start + d.data.len();
-        target[start..end].copy_from_slice(&d.data);
+/// An [`ArrayDelta`] run that does not fit inside the target array.
+///
+/// Returned by [`apply_deltas`] and [`FrameDelta::apply`] instead of
+/// panicking on an out-of-range slice index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaOutOfBounds {
+    /// Starting offset of the offending run.
+    pub offset: usize,
+    /// Length of the offending run in bytes.
+    pub len: usize,
+    /// Length of the array the run was applied to.
+    pub target_len: usize,
+}
+
+impl std::fmt::Display for DeltaOutOfBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "delta run at offset {} with {} bytes does not fit in a {}-byte array",
+            self.offset, self.len, self.target_len
+        )
     }
+}
+
+impl std::error::Error for DeltaOutOfBounds {}
+
+/// Check that every run in `deltas` fits inside an array of `target_len` bytes.
+///
+/// # Errors
+///
+/// Returns [`DeltaOutOfBounds`] for the first run that does not fit.
+pub fn check_deltas(target_len: usize, deltas: &[ArrayDelta]) -> Result<(), DeltaOutOfBounds> {
+    for d in deltas {
+        let offset = usize::from(d.offset);
+        let len = d.data.len();
+        let fits = offset.checked_add(len).is_some_and(|end| end <= target_len);
+        if !fits {
+            return Err(DeltaOutOfBounds {
+                offset,
+                len,
+                target_len,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Apply a set of [`ArrayDelta`]s to a mutable byte slice in-place.
+///
+/// All runs are bounds-checked before any byte is written, so on error
+/// `target` is left unchanged.
+///
+/// # Errors
+///
+/// Returns [`DeltaOutOfBounds`] if any run extends past the end of `target`.
+pub fn apply_deltas(target: &mut [u8], deltas: &[ArrayDelta]) -> Result<(), DeltaOutOfBounds> {
+    check_deltas(target.len(), deltas)?;
+    for d in deltas {
+        let start = usize::from(d.offset);
+        if let Some(dst) = target.get_mut(start..start + d.data.len()) {
+            dst.copy_from_slice(&d.data);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -305,13 +362,28 @@ impl FrameDelta {
     }
 
     /// Apply this frame delta to a mutable snapshot in-place.
-    pub fn apply(&self, target: &mut CoreSnapshot) {
-        apply_deltas(&mut target.cpu.work_ram, &self.ram_deltas);
-        apply_deltas(&mut target.ppu.chr, &self.chr_deltas);
-        apply_deltas(&mut target.ppu.nametable_ram, &self.nametable_deltas);
-        apply_deltas(&mut target.ppu.oam, &self.oam_deltas);
-        apply_deltas(&mut target.ppu.palette_ram, &self.palette_deltas);
+    ///
+    /// Every array run is bounds-checked before anything is written, so on
+    /// error `target` is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaOutOfBounds`] if any run does not fit its target array.
+    /// Deltas built by [`FrameDelta::compute`] always fit; this guards deltas
+    /// assembled by hand through the public fields.
+    pub fn apply(&self, target: &mut CoreSnapshot) -> Result<(), DeltaOutOfBounds> {
+        check_deltas(target.cpu.work_ram.len(), &self.ram_deltas)?;
+        check_deltas(target.ppu.chr.len(), &self.chr_deltas)?;
+        check_deltas(target.ppu.nametable_ram.len(), &self.nametable_deltas)?;
+        check_deltas(target.ppu.oam.len(), &self.oam_deltas)?;
+        check_deltas(target.ppu.palette_ram.len(), &self.palette_deltas)?;
+        apply_deltas(&mut target.cpu.work_ram, &self.ram_deltas)?;
+        apply_deltas(&mut target.ppu.chr, &self.chr_deltas)?;
+        apply_deltas(&mut target.ppu.nametable_ram, &self.nametable_deltas)?;
+        apply_deltas(&mut target.ppu.oam, &self.oam_deltas)?;
+        apply_deltas(&mut target.ppu.palette_ram, &self.palette_deltas)?;
         self.fields.apply(target);
+        Ok(())
     }
 }
 
@@ -379,7 +451,7 @@ mod tests {
         let after = [10, 99, 30, 88, 77];
         let deltas = diff_array(&before, &after);
         let mut buf = before;
-        apply_deltas(&mut buf, &deltas);
+        apply_deltas(&mut buf, &deltas).expect("in-bounds deltas");
         assert_eq!(buf, after);
     }
 
@@ -398,7 +470,7 @@ mod tests {
         assert!(!deltas.is_empty());
 
         let mut buf = before;
-        apply_deltas(&mut buf, &deltas);
+        apply_deltas(&mut buf, &deltas).expect("in-bounds deltas");
         assert_eq!(buf, after);
     }
 
@@ -470,7 +542,7 @@ mod tests {
 
         let fd = FrameDelta::compute(&before, &after);
         let mut target = before.clone();
-        fd.apply(&mut target);
+        fd.apply(&mut target).expect("computed delta fits");
 
         assert_eq!(target, after);
     }
@@ -488,7 +560,7 @@ mod tests {
         assert!(fd.fields.mapper.is_some());
 
         let mut target = before.clone();
-        fd.apply(&mut target);
+        fd.apply(&mut target).expect("computed delta fits");
 
         let mut restored = NesCore::new();
         restored.load_state(&target);
@@ -623,7 +695,7 @@ mod tests {
 
         let fd = FrameDelta::compute(&before, &after);
         let mut target = before.clone();
-        fd.apply(&mut target);
+        fd.apply(&mut target).expect("computed delta fits");
 
         assert_eq!(target.ppu.palette_ram[0], 0x0F);
         assert_eq!(target.ppu.palette_ram[16], 0x30);
@@ -650,7 +722,7 @@ mod tests {
         assert!(fd.compressed_size() > 0);
 
         let mut target = before.clone();
-        fd.apply(&mut target);
+        fd.apply(&mut target).expect("computed delta fits");
 
         assert_eq!(target.cpu.work_ram[0], 0xAA);
         assert_eq!(target.cpu.work_ram[1], 0xBB);

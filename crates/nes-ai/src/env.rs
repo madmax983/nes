@@ -7,7 +7,7 @@
 //! It handles the dirty work of downsampling frames, managing frame-skipping, computing
 //! rewards, and recording TAS movies, so the AI can focus purely on learning to win.
 
-use std::fs;
+use nes_core::file_io::{MAX_ROM_FILE_BYTES, read_file_capped};
 
 use nes_core::{
     Command, NesCore,
@@ -603,7 +603,7 @@ fn load_verified_snapshot(cfg: &AiProfileConfig) -> Result<SnapshotBundle, AiErr
 }
 
 fn read_rom_hash(path: &std::path::Path) -> Result<String, AiError> {
-    let rom = fs::read(path).map_err(|source| AiError::RomRead {
+    let rom = read_file_capped(path, MAX_ROM_FILE_BYTES).map_err(|source| AiError::RomRead {
         path: path.to_path_buf(),
         source,
     })?;
