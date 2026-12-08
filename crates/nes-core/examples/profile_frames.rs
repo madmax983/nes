@@ -8,7 +8,9 @@
 //! ```
 //!
 //! Defaults to the in-repo homebrew ROM. The first 120 frames (reset and PPU
-//! warm-up) are not timed.
+//! warm-up) are not timed. The last line ends with an output fingerprint
+//! (state hash + framebuffer) that must match between differently compiled
+//! binaries.
 use nes_core::{Command, NesCore};
 
 const HOMEBREW_ROM: &[u8] = include_bytes!("../../../roms/homebrew/homebrew.nes");
@@ -31,8 +33,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         core.execute(Command::StepFrame)?;
     }
     let elapsed = start.elapsed();
+    // Output fingerprint, so differently compiled binaries (PGO, LTO, ...) can
+    // be checked for bit-identical emulation, not just timed.
+    let mut fingerprint = core.state_hash();
+    for byte in core.framebuffer_rgba() {
+        fingerprint = (fingerprint ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
     println!(
-        "{frames} frames in {elapsed:?} ({:.3} ms/frame)",
+        "{frames} frames in {elapsed:?} ({:.3} ms/frame), output {fingerprint:016x}",
         elapsed.as_secs_f64() * 1000.0 / f64::from(frames)
     );
     Ok(())

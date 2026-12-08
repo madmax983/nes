@@ -497,6 +497,13 @@ impl LoadedMapper {
         }
     }
 
+    /// Whether [`Self::on_ppu_dot`] or [`Self::take_chr_bg_dirty`] can do
+    /// anything for this mapper. Must list every variant those two handle.
+    #[must_use]
+    fn has_ppu_dot_hooks(&self) -> bool {
+        matches!(self, Self::Mmc3(_) | Self::Fme7(_) | Self::Mmc5(_))
+    }
+
     fn on_ppu_dot(&mut self, scanline: u16, dot: u16, rendering_enabled: bool, ppu_ctrl: u8) {
         match self {
             Self::Mmc3(mapper) => mapper.on_ppu_dot(scanline, dot, rendering_enabled, ppu_ctrl),
@@ -2255,25 +2262,17 @@ impl NesCore {
         // per-cycle calls but avoids 5 wrapping_add operations per CPU cycle.
         // One CPU cycle = 1 APU cycle = 3 PPU cycles.
         self.scheduler.advance_by(cycles);
+        // The mapper variant cannot change inside a hardware burst, so decide
+        // once whether it needs the per-dot callback at all (only MMC3, FME-7
+        // and MMC5 do); every other mapper skips two enum dispatches per dot.
+        let dot_hooks = self.mapper_has_ppu_dot_hooks();
 
         for _ in 0..cycles {
             let dmc_request = self.apu.step_cpu_cycle(self.paused);
             for _ in 0..3 {
                 self.ppu.step_dot();
-                let mut bg_resync = false;
-                if let Some(mapper) = self.mapper.as_mut() {
-                    mapper.on_ppu_dot(
-                        self.ppu.scanline(),
-                        self.ppu.dot(),
-                        self.ppu.rendering_enabled_for_mapper_irq(),
-                        self.ppu.ctrl(),
-                    );
-                    bg_resync = mapper.take_chr_bg_dirty();
-                }
-                if bg_resync {
-                    // The MMC5 8x16-sprite latch flipped: re-push the background
-                    // ("B" bank) CHR window so backgrounds render from it.
-                    self.sync_mapper_chr_window();
+                if dot_hooks {
+                    self.run_mapper_dot_hooks();
                 }
                 self.pump_mapper_chr_fetches();
             }
@@ -2311,9 +2310,36 @@ impl NesCore {
         }
     }
 
+    fn mapper_has_ppu_dot_hooks(&self) -> bool {
+        self.mapper
+            .as_ref()
+            .is_some_and(LoadedMapper::has_ppu_dot_hooks)
+    }
+
+    /// Per-dot mapper callback (scanline IRQ counters, MMC5 sprite latch).
+    /// Callers skip it when [`Self::mapper_has_ppu_dot_hooks`] is false.
+    fn run_mapper_dot_hooks(&mut self) {
+        let mut bg_resync = false;
+        if let Some(mapper) = self.mapper.as_mut() {
+            mapper.on_ppu_dot(
+                self.ppu.scanline(),
+                self.ppu.dot(),
+                self.ppu.rendering_enabled_for_mapper_irq(),
+                self.ppu.ctrl(),
+            );
+            bg_resync = mapper.take_chr_bg_dirty();
+        }
+        if bg_resync {
+            // The MMC5 8x16-sprite latch flipped: re-push the background
+            // ("B" bank) CHR window so backgrounds render from it.
+            self.sync_mapper_chr_window();
+        }
+    }
+
     fn apply_dmc_dma_request(&mut self, request: DmcDmaRequest) {
         let sample = self.cpu.read_byte(request.addr);
         self.apu.load_dmc_sample(sample);
+        let dot_hooks = self.mapper_has_ppu_dot_hooks();
         for _ in 0..request.stall_cycles {
             self.scheduler.step_cpu_cycle();
             self.scheduler.step_apu_cycle();
@@ -2321,20 +2347,8 @@ impl NesCore {
             for _ in 0..3 {
                 self.scheduler.step_ppu_cycle();
                 self.ppu.step_dot();
-                let mut bg_resync = false;
-                if let Some(mapper) = self.mapper.as_mut() {
-                    mapper.on_ppu_dot(
-                        self.ppu.scanline(),
-                        self.ppu.dot(),
-                        self.ppu.rendering_enabled_for_mapper_irq(),
-                        self.ppu.ctrl(),
-                    );
-                    bg_resync = mapper.take_chr_bg_dirty();
-                }
-                if bg_resync {
-                    // The MMC5 8x16-sprite latch flipped: re-push the background
-                    // ("B" bank) CHR window so backgrounds render from it.
-                    self.sync_mapper_chr_window();
+                if dot_hooks {
+                    self.run_mapper_dot_hooks();
                 }
                 self.pump_mapper_chr_fetches();
             }
@@ -2536,6 +2550,18 @@ mod tests {
         let window = [4; 8192];
         // This should not panic or change anything
         mapper.sync_chr_ram_from_ppu_window(&window);
+    }
+
+    #[test]
+    fn ppu_dot_hooks_gate_matches_mappers_with_dot_callbacks() {
+        let nrom = LoadedMapper::Nrom(Nrom::from_prg_rom(vec![0; 32 * 1024]));
+        assert!(!nrom.has_ppu_dot_hooks());
+        let mmc3 = LoadedMapper::Mmc3(Mmc3::from_prg_chr(
+            vec![0; 32 * 1024],
+            vec![0; 8 * 1024],
+            NametableMirroring::Vertical,
+        ));
+        assert!(mmc3.has_ppu_dot_hooks());
     }
 
     #[test]

@@ -31,6 +31,8 @@ const SCANLINES_PER_FRAME: u16 = 262;
 const VBLANK_SCANLINE: u16 = 241;
 const PRE_RENDER_SCANLINE: u16 = 261;
 const VBLANK_EDGE_DOT: u16 = 1;
+/// Dots 257-320: the sprite pattern fetch window of a rendering scanline.
+const SPRITE_FETCH_DOTS: core::ops::RangeInclusive<u16> = 257..=320;
 const RENDER_MASK_BITS: u8 = MASK_SHOW_BG | MASK_SHOW_SPRITES;
 /// Hardware limit of sprites drawn on one scanline.
 const MAX_SPRITES_PER_SCANLINE: usize = 8;
@@ -743,6 +745,14 @@ impl Ppu {
     }
 
     /// Advances one PPU dot.
+    ///
+    /// Split for the hot loop: the 61,440 visible-pixel dots per frame take
+    /// the small inlined path below; every other dot (horizontal and vertical
+    /// blank, sprite fetch window, pre-render line) goes through
+    /// [`Self::step_non_pixel_dot`]. The order of side effects within a dot is
+    /// the same as a single straight-line function: sprite-0 hit / dot-257
+    /// reload, queued live updates, pixel output or sprite prefetch, then
+    /// scroll updates.
     pub fn step_dot(&mut self) {
         // Start each dot with an empty pattern-fetch log (only tracked for the
         // MMC2/MMC4 CHR latch; a no-op otherwise).
@@ -754,71 +764,101 @@ impl Ppu {
             && self.odd_frame
             && self.rendering_enabled()
         {
-            self.dot = 0;
-            self.scanline = 0;
-            self.frame_counter = self.frame_counter.saturating_add(1);
-            self.odd_frame = !self.odd_frame;
-            self.status &= !STATUS_VBLANK;
+            self.skip_odd_frame_dot();
             return;
         }
 
         self.dot = self.dot.saturating_add(1);
         if self.dot >= DOTS_PER_SCANLINE {
-            self.dot = 0;
-            self.scanline = self.scanline.saturating_add(1);
-            if self.scanline >= SCANLINES_PER_FRAME {
-                self.scanline = 0;
-                self.frame_counter = self.frame_counter.saturating_add(1);
-                self.odd_frame = !self.odd_frame;
-                self.status &= !STATUS_VBLANK;
+            self.advance_scanline();
+        }
+
+        let scanline = self.scanline;
+        let dot = self.dot;
+        if scanline < FRAME_HEIGHT as u16 && (1..=FRAME_WIDTH as u16).contains(&dot) {
+            let x = usize::from(dot - 1);
+            let y = usize::from(scanline);
+            if self.status & STATUS_SPRITE_ZERO_HIT == 0 {
+                self.update_sprite_zero_hit(x, y);
             }
-        }
-
-        if self.scanline == VBLANK_SCANLINE && self.dot == VBLANK_EDGE_DOT {
-            // Capture scroll/ctrl before the NMI handler gets a chance to overwrite them.
-            // SMB writes scroll_x=0 (status bar) in its NMI handler; capturing here preserves
-            // the game-area scroll so render_full_framebuffer() restores frames correctly.
-            self.render_scroll_x = self.scroll_x;
-            self.render_scroll_y = self.scroll_y;
-            self.render_ctrl = self.ctrl;
-            self.render_capture_valid = true;
-            self.status |= STATUS_VBLANK;
-            if self.ctrl & CTRL_NMI_ENABLE != 0 {
-                self.nmi_pending = true;
+            self.apply_due_live_updates();
+            self.write_pixel(x, y);
+            if dot == FRAME_WIDTH as u16
+                && self.rendering_enabled()
+                && self.live_bg_tracks_vram_addr
+            {
+                self.increment_vertical_scroll();
             }
+        } else {
+            self.step_non_pixel_dot(scanline, dot);
         }
+    }
 
-        if self.scanline < 240 && (1..=256).contains(&self.dot) {
-            self.update_sprite_zero_hit(self.dot as usize - 1, self.scanline as usize);
+    /// Odd-frame skip: with rendering on, the pre-render line is one dot
+    /// shorter on odd frames, so jump straight to dot 0 of scanline 0.
+    #[cold]
+    #[inline(never)]
+    fn skip_odd_frame_dot(&mut self) {
+        self.dot = 0;
+        self.scanline = 0;
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.odd_frame = !self.odd_frame;
+        self.status &= !STATUS_VBLANK;
+    }
+
+    #[inline(never)]
+    fn advance_scanline(&mut self) {
+        self.dot = 0;
+        self.scanline = self.scanline.saturating_add(1);
+        if self.scanline >= SCANLINES_PER_FRAME {
+            self.scanline = 0;
+            self.frame_counter = self.frame_counter.saturating_add(1);
+            self.odd_frame = !self.odd_frame;
+            self.status &= !STATUS_VBLANK;
         }
-        if self.scanline < 240 && self.dot == 257 {
-            if self.rendering_enabled() {
-                self.reload_horizontal_scroll_from_temp();
+    }
+
+    /// Every dot that does not output a pixel: dots 0 and 257-340 of visible
+    /// lines, the post-render and vblank lines, and the pre-render line.
+    #[inline(never)]
+    fn step_non_pixel_dot(&mut self, scanline: u16, dot: u16) {
+        if scanline < FRAME_HEIGHT as u16 {
+            if dot == 257 {
+                if self.rendering_enabled() {
+                    self.reload_horizontal_scroll_from_temp();
+                }
+                self.update_sprite_overflow(usize::from(scanline));
             }
-            self.update_sprite_overflow(self.scanline as usize);
-        }
-        self.apply_due_live_chr_updates();
-        self.apply_due_live_bg_updates();
-        self.prefetch_sprite_pattern_slot();
-        self.render_visible_dot();
-
-        if self.scanline < FRAME_HEIGHT as u16
-            && self.dot == 256
-            && self.rendering_enabled()
-            && self.live_bg_tracks_vram_addr
-        {
-            self.increment_vertical_scroll();
-        }
-
-        if self.scanline == PRE_RENDER_SCANLINE
-            && (280..=304).contains(&self.dot)
-            && self.rendering_enabled()
-        {
-            self.reload_vertical_scroll_from_temp();
-        }
-
-        if self.scanline == PRE_RENDER_SCANLINE && self.dot == VBLANK_EDGE_DOT {
-            self.status &= !(STATUS_VBLANK | STATUS_SPRITE_ZERO_HIT | STATUS_SPRITE_OVERFLOW);
+            self.apply_due_live_updates();
+            if SPRITE_FETCH_DOTS.contains(&dot) {
+                self.prefetch_sprite_pattern_slot();
+            }
+        } else if scanline == PRE_RENDER_SCANLINE {
+            self.apply_due_live_updates();
+            if SPRITE_FETCH_DOTS.contains(&dot) {
+                self.prefetch_sprite_pattern_slot();
+            }
+            if (280..=304).contains(&dot) && self.rendering_enabled() {
+                self.reload_vertical_scroll_from_temp();
+            }
+            if dot == VBLANK_EDGE_DOT {
+                self.status &= !(STATUS_VBLANK | STATUS_SPRITE_ZERO_HIT | STATUS_SPRITE_OVERFLOW);
+            }
+        } else {
+            if scanline == VBLANK_SCANLINE && dot == VBLANK_EDGE_DOT {
+                // Capture scroll/ctrl before the NMI handler gets a chance to overwrite them.
+                // SMB writes scroll_x=0 (status bar) in its NMI handler; capturing here preserves
+                // the game-area scroll so render_full_framebuffer() restores frames correctly.
+                self.render_scroll_x = self.scroll_x;
+                self.render_scroll_y = self.scroll_y;
+                self.render_ctrl = self.ctrl;
+                self.render_capture_valid = true;
+                self.status |= STATUS_VBLANK;
+                if self.ctrl & CTRL_NMI_ENABLE != 0 {
+                    self.nmi_pending = true;
+                }
+            }
+            self.apply_due_live_updates();
         }
     }
 
@@ -1108,6 +1148,19 @@ impl Ppu {
                 scroll_y: self.scroll_y,
             });
         self.mark_render_state_dirty();
+    }
+
+    /// Applies queued mid-frame CHR and background-state updates that are
+    /// due by the current dot. Both queues are empty on almost every dot, so
+    /// check that before computing the cycle position.
+    #[inline]
+    fn apply_due_live_updates(&mut self) {
+        if !self.pending_live_chr_updates.is_empty() {
+            self.apply_due_live_chr_updates();
+        }
+        if !self.pending_live_bg_updates.is_empty() {
+            self.apply_due_live_bg_updates();
+        }
     }
 
     fn apply_due_live_chr_updates(&mut self) {
@@ -1808,6 +1861,7 @@ impl Ppu {
         self.status &= !STATUS_SPRITE_OVERFLOW;
     }
 
+    #[cfg(test)]
     fn render_visible_dot(&mut self) {
         if self.scanline >= FRAME_HEIGHT as u16 {
             return;
@@ -1815,8 +1869,13 @@ impl Ppu {
         if !(1..=FRAME_WIDTH as u16).contains(&self.dot) {
             return;
         }
-        let x = usize::from(self.dot - 1);
-        let y = usize::from(self.scanline);
+        self.write_pixel(usize::from(self.dot - 1), usize::from(self.scanline));
+    }
+
+    /// Renders visible pixel (`x`, `y`) into the framebuffer. The caller has
+    /// already checked that the current dot is a visible pixel.
+    #[inline]
+    fn write_pixel(&mut self, x: usize, y: usize) {
         self.framebuffer[y * FRAME_WIDTH + x] = self.render_pixel_cached(x, y);
     }
 
