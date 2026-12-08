@@ -15,6 +15,10 @@ This repository hosts a Rust NES emulator workspace focused on systems learning,
 - `crates/nes-relay`: room relay server for internet netplay sessions.
 - `crates/nes-ai`: Burn-based training/eval stack for snapshot-start control tasks with TAS replay artifacts.
 
+## Edge builds
+
+Every push to `trunk` publishes prebuilt binaries (`nes-desktop`, `nes-tui`, `nes-mcp`, `nes-relay`) for Linux x86_64, Windows x86_64 and macOS (arm64 and x86_64) to the rolling [`edge` pre-release](https://github.com/madmax983/nes/releases/tag/edge), with a `SHA256SUMS.txt` to verify them. They are unsigned development builds; on macOS clear the quarantine flag with `xattr -d com.apple.quarantine <binary>`. The workflow lives in `.github/workflows/edge-release.yml`.
+
 ## v0 Quality Gates
 
 `v0` is considered complete only when all are true:
