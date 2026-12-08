@@ -33,6 +33,8 @@ const PRE_RENDER_SCANLINE: u16 = 261;
 const VBLANK_EDGE_DOT: u16 = 1;
 const RENDER_MASK_BITS: u8 = MASK_SHOW_BG | MASK_SHOW_SPRITES;
 const PPU_ADDR_MASK: u16 = 0x3FFF;
+/// Width of the internal `v`/`t` scroll registers (15 bits).
+const LOOPY_REG_MASK: u16 = 0x7FFF;
 
 const CHR_BYTES: usize = 8 * 1024;
 const NAMETABLE_RAM_BYTES: usize = 2 * 1024;
@@ -626,8 +628,10 @@ impl Ppu {
         self.nametable_ram = snapshot.nametable_ram;
         self.palette_ram = snapshot.palette_ram;
         self.write_toggle = snapshot.write_toggle;
-        self.vram_addr = snapshot.vram_addr;
-        self.temp_addr = snapshot.temp_addr;
+        // `v` and `t` are 15-bit registers; drop any bits a corrupt or
+        // hand-edited snapshot may carry above that.
+        self.vram_addr = snapshot.vram_addr & LOOPY_REG_MASK;
+        self.temp_addr = snapshot.temp_addr & LOOPY_REG_MASK;
         self.fine_x = snapshot.fine_x;
         self.scroll_x = snapshot.scroll_x;
         self.scroll_y = snapshot.scroll_y;
@@ -1837,8 +1841,15 @@ impl Ppu {
         self.vram_addr = self.vram_addr.wrapping_add(increment) & PPU_ADDR_MASK;
     }
 
+    /// Reads the PPU address space.
+    ///
+    /// `addr` may carry the fine-Y bits (12-14) of the 15-bit `v` register;
+    /// the PPU address bus is 14 bits wide, so it is masked to `$0000-$3FFF`
+    /// before indexing anything. This keeps every index below its buffer's
+    /// length for all `u16` inputs (see `nes-proof/src/ppu_addr.rs`).
     fn read_ppu_data(&self, addr: u16) -> u8 {
-        match addr & PPU_ADDR_MASK {
+        let addr = addr & PPU_ADDR_MASK;
+        match addr {
             0x0000..=0x1FFF => self.chr[addr as usize],
             0x2000..=0x3EFF => {
                 let index = self.nametable_index(addr);
@@ -1849,9 +1860,12 @@ impl Ppu {
         }
     }
 
+    /// Writes the PPU address space. `addr` is masked to 14 bits exactly
+    /// like [`Self::read_ppu_data`].
     fn write_ppu_data(&mut self, addr: u16, value: u8) {
+        let addr = addr & PPU_ADDR_MASK;
         let mut changed = false;
-        match addr & PPU_ADDR_MASK {
+        match addr {
             0x0000..=0x1FFF if self.chr_writable => {
                 let index = addr as usize;
                 if self.chr[index] != value {
@@ -2077,6 +2091,48 @@ mod tests {
         ppu.write_register(0x2006, 0x00);
         ppu.write_register(0x2007, 0x22);
         assert_ne!(ppu.read_ppu_data(0x2000), ppu.read_ppu_data(0x2800));
+    }
+
+    #[test]
+    fn ppu_data_addresses_alias_into_14_bit_space() {
+        // Regression for #1516: a 15-bit `v` (fine-Y set) used to index CHR
+        // with the unmasked address and panic past 8 KiB.
+        let mut ppu = Ppu::new();
+        ppu.load_cartridge(&[], NametableMirroring::Horizontal);
+        for high in [0x0000u16, 0x4000, 0x8000, 0xC000] {
+            ppu.write_ppu_data(high | 0x1127, 0x5A);
+            assert_eq!(ppu.read_ppu_data(0x1127), 0x5A, "CHR alias {high:#06X}");
+            ppu.write_ppu_data(high | 0x2042, 0x33);
+            assert_eq!(
+                ppu.read_ppu_data(0x2042),
+                0x33,
+                "nametable alias {high:#06X}"
+            );
+            ppu.write_ppu_data(high | 0x3F01, 0x21);
+            assert_eq!(ppu.read_ppu_data(0x3F01), 0x21, "palette alias {high:#06X}");
+        }
+    }
+
+    #[test]
+    fn every_u16_ppu_address_is_readable_and_writable() {
+        let mut ppu = Ppu::new();
+        ppu.load_cartridge(&[], NametableMirroring::Vertical);
+        for addr in 0..=u16::MAX {
+            ppu.write_ppu_data(addr, 0x01);
+            let _ = ppu.read_ppu_data(addr);
+        }
+    }
+
+    #[test]
+    fn restore_masks_vram_and_temp_addr_to_15_bits() {
+        let mut ppu = Ppu::new();
+        let mut snapshot = ppu.snapshot();
+        snapshot.vram_addr = 0xFFFF;
+        snapshot.temp_addr = 0xFFFF;
+        ppu.restore(snapshot);
+        let restored = ppu.snapshot();
+        assert_eq!(restored.vram_addr, 0x7FFF);
+        assert_eq!(restored.temp_addr, 0x7FFF);
     }
 
     #[test]
