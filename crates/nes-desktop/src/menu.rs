@@ -39,7 +39,9 @@ impl DesktopMenu {
         #[cfg(target_os = "macos")]
         self.native.root.init_for_nsapp();
 
-        #[cfg(target_os = "linux")]
+        // Only the Windows path needs the window handle; macOS attaches the
+        // menu to the whole app and other platforms have no native menu.
+        #[cfg(not(target_os = "windows"))]
         let _ = window;
 
         Ok(())
