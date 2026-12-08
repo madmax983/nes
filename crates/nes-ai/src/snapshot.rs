@@ -1,3 +1,4 @@
+use nes_core::file_io::{MAX_SAVE_STATE_FILE_BYTES, read_file_capped};
 use std::path::Path;
 use std::{fmt::Write as _, fs};
 
@@ -71,9 +72,11 @@ pub fn write_snapshot_bundle(
 /// Returns [`AiError`] if the file cannot be read, parsed, or if the bundle
 /// version does not match [`SNAPSHOT_BUNDLE_VERSION`].
 pub fn load_snapshot_bundle(path: &Path) -> Result<SnapshotBundle, AiError> {
-    let bytes = fs::read(path).map_err(|source| AiError::SnapshotRead {
-        path: path.to_path_buf(),
-        source,
+    let bytes = read_file_capped(path, MAX_SAVE_STATE_FILE_BYTES).map_err(|source| {
+        AiError::SnapshotRead {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     let bundle: SnapshotBundle =
         serde_json::from_slice(&bytes).map_err(|source| AiError::SnapshotParse {

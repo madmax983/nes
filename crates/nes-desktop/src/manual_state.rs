@@ -1,3 +1,4 @@
+use nes_core::file_io::{MAX_SAVE_STATE_FILE_BYTES, read_file_capped};
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -76,7 +77,7 @@ fn hash_prefix(rom_hash: &str) -> String {
 }
 
 fn read_save_state_file(path: &Path) -> Result<SaveStateFile, String> {
-    let encoded = fs::read(path)
+    let encoded = read_file_capped(path, MAX_SAVE_STATE_FILE_BYTES)
         .map_err(|err| format!("failed to read save-state file '{}': {err}", path.display()))?;
     let payload: SaveStateFile = serde_json::from_slice(&encoded).map_err(|err| {
         format!(

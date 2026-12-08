@@ -1,4 +1,4 @@
-use std::fs;
+use nes_core::file_io::{MAX_ROM_FILE_BYTES, read_file_capped};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -232,7 +232,8 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let (rom_path, loaded_config_path, cli_options) = resolve_rom_path()?;
-    let rom_bytes = fs::read(&rom_path).map_err(|err| format_rom_read_error(&rom_path, &err))?;
+    let rom_bytes = read_file_capped(&rom_path, MAX_ROM_FILE_BYTES)
+        .map_err(|err| format_rom_read_error(&rom_path, &err))?;
 
     let mut core = NesCore::new();
     let info = core

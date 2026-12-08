@@ -3,6 +3,7 @@
 //! A utility to bootstrap the reinforcement learning environment by saving
 //! a snapshot state (e.g., SMB 1-1) required to train the control policy.
 
+use nes_core::file_io::{MAX_ROM_FILE_BYTES, read_file_capped};
 use std::{env, fs, path::PathBuf};
 
 use comfy_table::{Cell, Color as TableColor, Table, presets::UTF8_FULL};
@@ -50,8 +51,8 @@ fn run() -> Result<(), String> {
     let movie_path = PathBuf::from(&args[2]);
     let out_path = PathBuf::from(&args[3]);
 
-    let rom =
-        fs::read(&rom_path).map_err(|e| format_rom_read_error(&rom_path.to_string_lossy(), &e))?;
+    let rom = read_file_capped(&rom_path, MAX_ROM_FILE_BYTES)
+        .map_err(|e| format_rom_read_error(&rom_path.to_string_lossy(), &e))?;
     let rom_hash = sha256_hex(&rom);
 
     let movie_json = fs::read(&movie_path).map_err(|e| format!("Failed to read TAS json: {e}"))?;

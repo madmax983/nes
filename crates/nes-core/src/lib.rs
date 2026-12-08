@@ -16,6 +16,11 @@ pub mod cheat_codes;
 pub mod constants;
 /// 6502 CPU engine and status register helpers.
 pub mod cpu;
+/// Size-capped file reads for ROM and save-state loaders.
+///
+/// Requires `std` for `std::fs`.
+#[cfg(feature = "std")]
+pub mod file_io;
 /// Cartridge PRG mapper implementations and contracts.
 pub mod mapper;
 /// PPM image encoding utilities.

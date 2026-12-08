@@ -99,7 +99,9 @@ impl CompressedTimeline {
         // Replay deltas between keyframe and target.
         for delta in &self.deltas {
             if delta.frame_id > kf.frame_id && delta.frame_id <= target_frame_id {
-                delta.apply(&mut snap);
+                // A delta that does not fit means the chain is corrupt;
+                // report the frame as unavailable rather than panic.
+                delta.apply(&mut snap).ok()?;
             }
         }
         Some(snap)
@@ -126,15 +128,25 @@ impl CompressedTimeline {
                 .map(|kf| kf.frame_id)
                 .unwrap_or(u64::MAX);
 
-            if self.deltas.front().is_some_and(|d| d.frame_id < next_kf_id) {
-                // Advance the oldest keyframe by absorbing the first delta into
-                // it in-place. This removes one delta (net -1) without breaking
-                // the anchor chain.
-                let delta = self.deltas.pop_front().unwrap();
-                if let Some(oldest) = self.keyframes.front_mut() {
-                    delta.apply(&mut oldest.snapshot);
-                    oldest.frame_id = delta.frame_id;
-                }
+            let absorbable = self.deltas.front().is_some_and(|d| d.frame_id < next_kf_id);
+            let absorbed = absorbable
+                && match (self.deltas.front(), self.keyframes.front_mut()) {
+                    // Advance the oldest keyframe by absorbing the first delta
+                    // into it in-place. This removes one delta (net -1) without
+                    // breaking the anchor chain. `apply` leaves the snapshot
+                    // untouched on error, so a bad delta falls through to the
+                    // drop-keyframe branch below.
+                    (Some(delta), Some(oldest)) => {
+                        let ok = delta.apply(&mut oldest.snapshot).is_ok();
+                        if ok {
+                            oldest.frame_id = delta.frame_id;
+                        }
+                        ok
+                    }
+                    _ => false,
+                };
+            if absorbed {
+                self.deltas.pop_front();
             } else {
                 // No deltas anchored to oldest keyframe — drop it and any
                 // orphaned deltas that preceded the next keyframe.

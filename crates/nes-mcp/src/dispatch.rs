@@ -6,6 +6,7 @@
 //! and translates emulator state back into the `DispatchOutput` enum for serialization.
 
 use core::fmt;
+use nes_core::file_io::{MAX_ROM_FILE_BYTES, read_file_capped};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::sync::{Mutex, OnceLock};
@@ -840,7 +841,7 @@ fn parse_integer(raw: &str) -> Result<u64, DispatchError> {
 
 fn parse_rom_payload(params: &ToolParams) -> Result<Vec<u8>, DispatchError> {
     if let Some(path) = params.get("rom_path") {
-        return fs::read(path).map_err(|err| {
+        return read_file_capped(path, MAX_ROM_FILE_BYTES).map_err(|err| {
             DispatchError::InvalidParams(format!("unable to read rom_path '{path}': {err}"))
         });
     }
