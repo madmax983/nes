@@ -73,7 +73,14 @@ trainer="$pgo_dir/gen-target/${target:+$target/}release/examples/profile_frames"
 rm -rf "$raw_dir"
 mkdir -p "$raw_dir"
 
-fingerprint() { "$@" | tee /dev/stderr | sed -n 's/.*output \([0-9a-f]*\)$/\1/p'; }
+# Echo the run's output to stderr (Git Bash on Windows has no /dev/stderr for
+# tee) and print just its output fingerprint.
+fingerprint() {
+  local out
+  out="$("$@")"
+  printf '%s\n' "$out" >&2
+  printf '%s\n' "$out" | sed -n 's/.*output \([0-9a-f]*\)$/\1/p'
+}
 
 echo "==> PGO: training"
 train_homebrew="$(fingerprint "$trainer" 1200)"
