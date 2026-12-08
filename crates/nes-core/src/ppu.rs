@@ -32,6 +32,8 @@ const VBLANK_SCANLINE: u16 = 241;
 const PRE_RENDER_SCANLINE: u16 = 261;
 const VBLANK_EDGE_DOT: u16 = 1;
 const RENDER_MASK_BITS: u8 = MASK_SHOW_BG | MASK_SHOW_SPRITES;
+/// Hardware limit of sprites drawn on one scanline.
+const MAX_SPRITES_PER_SCANLINE: usize = 8;
 const PPU_ADDR_MASK: u16 = 0x3FFF;
 /// Width of the internal `v`/`t` scroll registers (15 bits).
 const LOOPY_REG_MASK: u16 = 0x7FFF;
@@ -304,6 +306,7 @@ pub struct Ppu {
     render_revision: u64,
     bg_tile_cache: BgTileCache,
     sprite_scanline_cache: SpriteScanlineCache,
+    sprite_slot_cache: SpriteSlotCache,
     /// When set, pattern-table fetch addresses are recorded during `step_dot`
     /// so the MMC2/MMC4 CHR tile latch can observe them. Enabled by the core
     /// only for those mappers; all other mappers leave this off, so the render
@@ -331,6 +334,13 @@ struct BgTileCache {
     plane0: u8,
     plane1: u8,
     palette_colors: [u8; 4],
+    /// Screen row and `[span_x_start, span_x_end)` pixel range that the
+    /// cached tile covers. Pixels in the span map to the same key, so the
+    /// per-pixel address math can be skipped. Only meaningful while `key`
+    /// is `Some`; every render-state change resets the whole cache.
+    span_y: usize,
+    span_x_start: usize,
+    span_x_end: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -347,11 +357,33 @@ struct SpriteScanlineCacheKey {
     render_revision: u64,
 }
 
+/// Per-scanline sprite cache. At most eight sprites render on a scanline,
+/// so eight entries suffice; keeping it small also keeps the per-write
+/// invalidation in [`Ppu::mark_render_state_dirty`] cheap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpriteScanlineCache {
     key: Option<SpriteScanlineCacheKey>,
     len: usize,
-    entries: [SpriteScanlineEntry; 64],
+    entries: [SpriteScanlineEntry; MAX_SPRITES_PER_SCANLINE],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpriteSlotCacheKey {
+    scanline: u16,
+    sprite_height: u8,
+    render_revision: u64,
+}
+
+/// OAM indices of the first eight sprites in range of one scanline, in OAM
+/// order. The sprite-fetch window (dots 257-320) asks for slot `n` on every
+/// one of its 64 dots; scanning all 64 OAM entries each time was the single
+/// largest cost in `step_dot`. Invalidated with the other render caches on
+/// any OAM, `$2000` or scroll write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SpriteSlotCache {
+    key: Option<SpriteSlotCacheKey>,
+    len: u8,
+    indices: [u8; MAX_SPRITES_PER_SCANLINE],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,7 +405,7 @@ impl Default for SpriteScanlineCache {
         Self {
             key: None,
             len: 0,
-            entries: [SpriteScanlineEntry::default(); 64],
+            entries: [SpriteScanlineEntry::default(); MAX_SPRITES_PER_SCANLINE],
         }
     }
 }
@@ -425,6 +457,7 @@ impl Ppu {
             render_revision: 0,
             bg_tile_cache: BgTileCache::default(),
             sprite_scanline_cache: SpriteScanlineCache::default(),
+            sprite_slot_cache: SpriteSlotCache::default(),
             record_chr_fetches: false,
             chr_fetch_buf: [0; CHR_FETCH_BUF_LEN],
             chr_fetch_len: 0,
@@ -528,6 +561,14 @@ impl Ppu {
         }
     }
 
+    /// Whether the most recent `step_dot` recorded any pattern fetches. Lets
+    /// the per-dot mapper pump skip draining for the common no-latch case.
+    #[must_use]
+    #[inline]
+    pub const fn has_chr_fetches(&self) -> bool {
+        self.chr_fetch_len != 0
+    }
+
     /// Drains the pattern-fetch addresses recorded during the most recent
     /// `step_dot` into `out`, returning how many were written. Always returns 0
     /// unless recording is enabled (see [`Ppu::set_chr_fetch_recording`]).
@@ -594,6 +635,7 @@ impl Ppu {
         self.render_revision = 0;
         self.bg_tile_cache = BgTileCache::default();
         self.sprite_scanline_cache = SpriteScanlineCache::default();
+        self.sprite_slot_cache = SpriteSlotCache::default();
     }
 
     /// Restores full PPU state from snapshot.
@@ -647,6 +689,7 @@ impl Ppu {
         self.render_revision = 0;
         self.bg_tile_cache = BgTileCache::default();
         self.sprite_scanline_cache = SpriteScanlineCache::default();
+        self.sprite_slot_cache = SpriteSlotCache::default();
         // record_chr_fetches is re-established by the core after load_state;
         // just clear any stale pending fetches.
         self.chr_fetch_len = 0;
@@ -1043,6 +1086,7 @@ impl Ppu {
         self.render_revision = self.render_revision.wrapping_add(1);
         self.bg_tile_cache = BgTileCache::default();
         self.sprite_scanline_cache = SpriteScanlineCache::default();
+        self.sprite_slot_cache = SpriteSlotCache::default();
     }
 
     fn sync_live_bg_state(&mut self) {
@@ -1355,6 +1399,16 @@ impl Ppu {
             return (self.read_palette(0x3F00), false);
         }
 
+        // Fast path: same tile row segment as the previous pixel, and no
+        // render-state change since (any change clears `key`).
+        if self.bg_tile_cache.key.is_some()
+            && self.bg_tile_cache.span_y == y
+            && (self.bg_tile_cache.span_x_start..self.bg_tile_cache.span_x_end).contains(&x)
+        {
+            let bit = 7 - ((x + usize::from(self.live_scroll_x)) % 8) as u8;
+            return self.bg_tile_cache_pixel(bit);
+        }
+
         let base_nt = (self.live_ctrl & 0x03) as usize;
         let base_nt_x = base_nt & 1;
         let base_nt_y = (base_nt >> 1) & 1;
@@ -1391,8 +1445,18 @@ impl Ppu {
         if self.bg_tile_cache.key != Some(key) {
             self.populate_bg_tile_cache(key);
         }
+        self.bg_tile_cache.span_y = y;
+        // The first tile on a row can start left of the screen when scrolled.
+        self.bg_tile_cache.span_x_start = x.saturating_sub(local_x % 8);
+        self.bg_tile_cache.span_x_end = x + (8 - local_x % 8);
 
-        let bit = 7 - (local_x % 8) as u8;
+        self.bg_tile_cache_pixel(7 - (local_x % 8) as u8)
+    }
+
+    /// Colour of pixel `bit` (7 = leftmost) of the cached tile row, and
+    /// whether it is opaque.
+    #[inline]
+    fn bg_tile_cache_pixel(&self, bit: u8) -> (u8, bool) {
         let low = (self.bg_tile_cache.plane0 >> bit) & 1;
         let high = (self.bg_tile_cache.plane1 >> bit) & 1;
         let color = (high << 1) | low;
@@ -1472,10 +1536,10 @@ impl Ppu {
             return;
         }
 
-        let mut entries = [SpriteScanlineEntry::default(); 64];
+        let mut entries = [SpriteScanlineEntry::default(); MAX_SPRITES_PER_SCANLINE];
         let mut len = 0usize;
         for sprite_index in 0..64 {
-            if len == 8 {
+            if len == MAX_SPRITES_PER_SCANLINE {
                 break;
             }
             if let Some(entry) = self.build_sprite_scanline_entry(sprite_index, y, len) {
@@ -1625,7 +1689,7 @@ impl Ppu {
             return;
         }
 
-        let Some(sprite_index) = self.nth_scanline_sprite(target_scanline as usize, slot) else {
+        let Some(sprite_index) = self.nth_scanline_sprite(target_scanline, slot) else {
             return;
         };
         // Report the sprite pattern fetch to the mapper's CHR tile latch. This
@@ -1645,28 +1709,44 @@ impl Ppu {
         self.prefetched_sprite_plane1[slot] = plane1;
     }
 
-    fn nth_scanline_sprite(&self, scanline: usize, slot: usize) -> Option<usize> {
-        let sprite_height = if self.ctrl & CTRL_SPRITE_SIZE_8X16 != 0 {
+    /// OAM index of the `slot`-th sprite (in OAM order) in range of
+    /// `scanline`, considering only the first eight in range.
+    fn nth_scanline_sprite(&mut self, scanline: u16, slot: usize) -> Option<usize> {
+        let sprite_height: u8 = if self.ctrl & CTRL_SPRITE_SIZE_8X16 != 0 {
             16
         } else {
             8
         };
-        let mut count = 0usize;
-        for sprite_index in 0..64 {
-            let base = sprite_index * 4;
-            let sprite_y = usize::from(self.oam[base]).wrapping_add(1);
+        let key = SpriteSlotCacheKey {
+            scanline,
+            sprite_height,
+            render_revision: self.render_revision,
+        };
+        if self.sprite_slot_cache.key != Some(key) {
+            self.sprite_slot_cache = self.scan_scanline_sprite_slots(scanline, sprite_height);
+            self.sprite_slot_cache.key = Some(key);
+        }
+        (slot < usize::from(self.sprite_slot_cache.len))
+            .then(|| usize::from(self.sprite_slot_cache.indices[slot]))
+    }
+
+    /// Scans OAM for the first eight sprites whose rows cover `scanline`.
+    fn scan_scanline_sprite_slots(&self, scanline: u16, sprite_height: u8) -> SpriteSlotCache {
+        let scanline = usize::from(scanline);
+        let sprite_height = usize::from(sprite_height);
+        let mut cache = SpriteSlotCache::default();
+        for (sprite_index, entry) in (0_u8..).zip(self.oam.chunks_exact(4)) {
+            let sprite_y = usize::from(entry[0]) + 1;
             if scanline < sprite_y || scanline >= sprite_y + sprite_height {
                 continue;
             }
-            if count == slot {
-                return Some(sprite_index);
-            }
-            count += 1;
-            if count >= 8 {
+            cache.indices[usize::from(cache.len)] = sprite_index;
+            cache.len += 1;
+            if usize::from(cache.len) == MAX_SPRITES_PER_SCANLINE {
                 break;
             }
         }
-        None
+        cache
     }
 
     fn update_sprite_zero_hit(&mut self, x: usize, y: usize) {
@@ -2736,6 +2816,91 @@ mod tests {
         }
         ppu.oam[3] = 0x00; // sprite 0 at x = 0
         ppu.oam[7 * 4 + 3] = 0x18; // sprite 7 at x = 24
+    }
+
+    /// Reference for the sprite slot cache: the pre-cache OAM walk.
+    fn nth_scanline_sprite_reference(ppu: &Ppu, scanline: usize, slot: usize) -> Option<usize> {
+        let height = if ppu.ctrl & 0x20 != 0 { 16 } else { 8 };
+        (0..64)
+            .filter(|&i| {
+                let top = usize::from(ppu.oam[i * 4]) + 1;
+                (top..top + height).contains(&scanline)
+            })
+            .take(8)
+            .nth(slot)
+    }
+
+    #[test]
+    fn sprite_slot_cache_matches_oam_walk_and_tracks_oam_writes() {
+        let mut ppu = Ppu::new();
+        configure_nine_sprite_limit_scene(&mut ppu);
+        for slot in 0..8 {
+            assert_eq!(
+                ppu.nth_scanline_sprite(1, slot),
+                nth_scanline_sprite_reference(&ppu, 1, slot)
+            );
+        }
+        assert_eq!(ppu.nth_scanline_sprite(1, 7), Some(7));
+
+        // Move sprite 3 off scanline 1 through the CPU-visible OAM port: the
+        // cached list must drop it and pull sprite 8 into slot 7.
+        ppu.write_register(0x2003, 3 * 4);
+        ppu.write_register(0x2004, 0xEF);
+        for slot in 0..8 {
+            assert_eq!(
+                ppu.nth_scanline_sprite(1, slot),
+                nth_scanline_sprite_reference(&ppu, 1, slot)
+            );
+        }
+        assert_eq!(ppu.nth_scanline_sprite(1, 3), Some(4));
+        assert_eq!(ppu.nth_scanline_sprite(1, 7), Some(8));
+    }
+
+    #[test]
+    fn sprite_slot_cache_follows_sprite_size_and_scanline() {
+        let mut ppu = Ppu::new();
+        configure_nine_sprite_limit_scene(&mut ppu);
+        // Scanline 12 is past an 8-row sprite starting at 1 but inside a
+        // 16-row one.
+        assert_eq!(ppu.nth_scanline_sprite(12, 0), None);
+        ppu.write_register(0x2000, 0x20);
+        assert_eq!(ppu.nth_scanline_sprite(12, 0), Some(0));
+        assert_eq!(
+            ppu.nth_scanline_sprite(12, 8),
+            nth_scanline_sprite_reference(&ppu, 12, 8)
+        );
+        assert_eq!(ppu.nth_scanline_sprite(40, 0), None);
+    }
+
+    #[test]
+    fn background_tile_span_matches_uncached_lookup_at_every_scroll() {
+        let mut ppu = Ppu::new();
+        let mut chr = [0_u8; CHR_BYTES];
+        for (i, byte) in chr.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(37).rotate_left((i % 7) as u32);
+        }
+        ppu.set_chr_window(&chr, false);
+        for i in 0..0x400_u16 {
+            ppu.write_ppu_data(0x2000 + i, (i as u8).wrapping_mul(13));
+            ppu.write_ppu_data(0x2400 + i, (i as u8).wrapping_mul(29));
+        }
+        for i in 0..16_u16 {
+            ppu.write_ppu_data(0x3F00 + i, (i as u8) * 3 + 1);
+        }
+        ppu.write_register(0x2001, 0x0A); // background incl. leftmost 8px
+        for scroll_x in 0..=255_u8 {
+            ppu.write_register(0x2005, scroll_x);
+            ppu.write_register(0x2005, 0);
+            for y in [0_usize, 7, 100] {
+                for x in 0..FRAME_WIDTH {
+                    assert_eq!(
+                        ppu.background_palette_index_cached(x, y),
+                        ppu.background_palette_index_live(x, y),
+                        "scroll_x={scroll_x} x={x} y={y}"
+                    );
+                }
+            }
+        }
     }
 
     fn configure_nine_sprite_limit_scene(ppu: &mut Ppu) {
