@@ -22,3 +22,17 @@ exclude = ["crates/nes-embassy"]
 
 [profile.dev.package.nes-core]
 opt-level = 2
+
+# Third-party crates: no debug info in dev/test builds. Our own crates keep
+# full debug info, so stepping through workspace code is unchanged. Measured
+# on a clean `cargo build --workspace --all-targets --all-features` (Linux,
+# 4 cores): 99 s -> 90 s and a 6.8 GB -> 4.2 GB target dir. See ADR 0005.
+[profile.dev.package."*"]
+debug = false
+
+# Release profile is deliberately left at Cargo's defaults (opt-level 3, thin
+# local LTO, 16 codegen units). codegen-units = 1, lto = "thin"/"fat",
+# panic = "abort" and target-cpu = x86-64-v3/native were each measured against
+# the homebrew-ROM and NOP-loop frame benches and none gave a gain that held up
+# across runs: all landed within about +/-5% and flipped sign between harnesses.
+# See ADR 0005 before adding any.
