@@ -34,20 +34,12 @@ jobs:
     env:
       # Pinned Verus release. Bump deliberately: new Verus versions can
       # change vstd lemmas and break proofs.
-      VERUS_TAG: latest
+      VERUS_TAG: release/0.2026.12.06.d8ac11a
       GH_TOKEN: ${{ github.token }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Resolve Verus release
-        run: |
-          gh release list --repo verus-lang/verus --limit 10
-          if [ "$VERUS_TAG" = "latest" ]; then
-            tag="$(gh release list --repo verus-lang/verus --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')"
-            echo "VERUS_TAG=$tag" >> "$GITHUB_ENV"
-          fi
 
       - name: Install Verus
         run: ./scripts/install-verus.sh "$VERUS_TAG" "$RUNNER_TEMP/verus"
