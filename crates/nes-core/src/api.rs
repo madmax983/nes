@@ -2290,6 +2290,9 @@ impl NesCore {
     /// the PPU records nothing, so `take_chr_fetches` returns 0 and this is a
     /// single cheap early return — zero behavior change.
     fn pump_mapper_chr_fetches(&mut self) {
+        if !self.ppu.has_chr_fetches() {
+            return;
+        }
         let mut buf = [0_u16; CHR_FETCH_BUF_LEN];
         let count = self.ppu.take_chr_fetches(&mut buf);
         if count == 0 {

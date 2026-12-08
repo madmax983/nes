@@ -74,6 +74,24 @@ fn homebrew_rom_frame_warm(bencher: divan::Bencher) {
     });
 }
 
+/// Sprite/audio stress ROM (built by `nes-test-harness`'s
+/// `build_sprite_stress_rom`): 64 sprites at 16 per scanline, 8x16 toggling,
+/// scrolling background and three APU channels. Exercises the sprite
+/// evaluation, overflow and mixer paths the homebrew ROM leaves idle.
+const SPRITE_STRESS_ROM: &[u8] = include_bytes!("../../../roms/homebrew/sprite_stress.nes");
+
+#[divan::bench]
+fn sprite_stress_frame_warm(bencher: divan::Bencher) {
+    let mut core = NesCore::new();
+    core.load_ines_rom(SPRITE_STRESS_ROM).unwrap();
+    for _ in 0..120 {
+        core.execute(Command::StepFrame).unwrap();
+    }
+    bencher.bench_local(|| {
+        core.execute(Command::StepFrame).unwrap();
+    });
+}
+
 /// Scanline throughput — one 341-dot scanline.
 ///
 /// Isolates per-scanline work (sprite evaluation, overflow check)
