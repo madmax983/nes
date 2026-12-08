@@ -28,9 +28,32 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-targets --all-features
 
-      - name: Verus proofs
-        shell: pwsh
-        run: ./scripts/verus-check.ps1
+  verus:
+    name: Verus proofs
+    runs-on: ubuntu-latest
+    env:
+      # Pinned Verus release. Bump deliberately: new Verus versions can
+      # change vstd lemmas and break proofs.
+      VERUS_TAG: latest
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve Verus release
+        run: |
+          gh release list --repo verus-lang/verus --limit 10
+          if [ "$VERUS_TAG" = "latest" ]; then
+            tag="$(gh release list --repo verus-lang/verus --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')"
+            echo "VERUS_TAG=$tag" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Verus
+        run: ./scripts/install-verus.sh "$VERUS_TAG" "$RUNNER_TEMP/verus"
+
+      - name: Verify every nes-proof file
+        run: ./scripts/verus-check.sh "$VERUS"
 
   no-std:
     name: nes-core (no_std)
