@@ -93,9 +93,10 @@ proptest! {
         target in proptest::collection::vec(any::<u8>(), 0..1024),
         deltas_bytes in proptest::collection::vec(any::<u8>(), 0..1024),
     ) {
-        let deltas: Vec<ArrayDelta> = deltas_bytes
-            .chunks_exact(5)
-            .map(|c| delta(u16::from_le_bytes([c[0], c[1]]), &c[2..5]))
+        let (chunks, _) = deltas_bytes.as_chunks::<5>();
+        let deltas: Vec<ArrayDelta> = chunks
+            .iter()
+            .map(|[lo, hi, data @ ..]| delta(u16::from_le_bytes([*lo, *hi]), data))
             .collect();
         let all_fit = deltas
             .iter()
