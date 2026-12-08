@@ -29,8 +29,7 @@ proptest! {
 }
 
 #[test]
-#[should_panic(expected = "timeout")]
-fn havoc_crash_mcp_dos_wait_frames() {
+fn regression_macro_wait_u64_max_returns_error() {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -38,13 +37,29 @@ fn havoc_crash_mcp_dos_wait_frames() {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut core = NesCore::new();
-        // The trigger: A wait command with u64::MAX will hang the thread forever.
-        let script = "WAIT 18446744073709551615";
-        let _ = execute_macro_script(&mut core, script, None);
-        tx.send(()).unwrap();
+        // Regression: WAIT u64::MAX used to step frames forever.
+        let result = execute_macro_script(&mut core, "WAIT 18446744073709551615", None);
+        let _ = tx.send(result);
     });
 
-    // Wait for up to 1 second. If it doesn't finish, we've successfully proven the DoS.
-    rx.recv_timeout(Duration::from_millis(500))
-        .expect("timeout");
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("WAIT u64::MAX must return promptly instead of hanging");
+    let err = result.expect_err("WAIT u64::MAX must be rejected");
+    assert!(err.contains("exceeds the macro frame budget"), "{err}");
+}
+
+#[test]
+fn regression_run_macro_tool_rejects_over_budget_wait() {
+    let mut core = NesCore::new();
+    let before = core.ppu_frame_counter();
+    let mut params = ToolParams::new();
+    params.insert("script".to_owned(), "WAIT 18446744073709551615".to_owned());
+    let err = dispatch_tool(&mut core, "run_macro", &params)
+        .expect_err("over-budget WAIT must be rejected by the run_macro tool");
+    assert!(
+        err.to_string().contains("exceeds the macro frame budget"),
+        "{err}"
+    );
+    assert_eq!(core.ppu_frame_counter(), before);
 }

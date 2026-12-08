@@ -32,8 +32,7 @@ fn havoc_crash_mcp_daemon_oom() {
 }
 
 #[test]
-#[should_panic(expected = "timeout")]
-fn havoc_dos_macro_wait_hang() {
+fn regression_macro_wait_u64_max_does_not_hang() {
     use nes_core::NesCore;
     use nes_mcp::macro_engine::execute_macro_script;
     use std::sync::mpsc;
@@ -43,13 +42,14 @@ fn havoc_dos_macro_wait_hang() {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut core = NesCore::new();
-        // The trigger: A wait command with u64::MAX will hang the thread forever.
-        let script = "WAIT 18446744073709551615";
-        let _ = execute_macro_script(&mut core, script, None);
-        tx.send(()).unwrap();
+        // Regression: WAIT u64::MAX used to step frames forever.
+        let result = execute_macro_script(&mut core, "WAIT 18446744073709551615", None);
+        let _ = tx.send(result);
     });
 
-    // Wait for up to 1 second. If it doesn't finish, we've successfully proven the DoS.
-    rx.recv_timeout(Duration::from_millis(500))
-        .expect("timeout");
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("WAIT u64::MAX must return promptly instead of hanging");
+    let err = result.expect_err("WAIT u64::MAX must be rejected");
+    assert!(err.contains("exceeds the macro frame budget"), "{err}");
 }
