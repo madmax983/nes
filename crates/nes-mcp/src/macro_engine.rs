@@ -7,6 +7,29 @@
 
 use nes_core::{Button, Command, NesCore};
 
+/// Maximum number of frames one macro script may step in total.
+///
+/// This is ten minutes of NTSC emulation (60 frames/s), which takes roughly a
+/// minute of wall time in a release build. Longer runs can be split across
+/// several scripts or `run_macro` calls. Without a cap, a single
+/// `WAIT 18446744073709551615` line (reachable from the MCP `run_macro` tool)
+/// would block the calling thread forever. The budget covers the whole script,
+/// so many large `WAIT` lines cannot add up past it either.
+pub const MAX_MACRO_FRAMES: u64 = 60 * 60 * 10;
+
+/// Returns the new running frame total if stepping `frames` more frames keeps
+/// the script within [`MAX_MACRO_FRAMES`], or `None` if it would exceed it.
+///
+/// Mirrors `reserve_frames` in `nes-proof/src/macro_budget.rs`.
+#[must_use]
+#[inline]
+pub const fn reserve_frames(elapsed: u64, frames: u64) -> Option<u64> {
+    match elapsed.checked_add(frames) {
+        Some(total) if total <= MAX_MACRO_FRAMES => Some(total),
+        _ => None,
+    }
+}
+
 /// Executes a simple line-based macro script on the given [`NesCore`].
 ///
 /// Scripts are executed synchronously and block until the entire sequence
@@ -14,7 +37,8 @@ use nes_core::{Button, Command, NesCore};
 /// without manual user interaction.
 ///
 /// Supported commands:
-/// - `WAIT <frames>`: Steps the emulator for the given number of frames.
+/// - `WAIT <frames>`: Steps the emulator for the given number of frames. The
+///   total across all `WAIT` lines may not exceed [`MAX_MACRO_FRAMES`].
 /// - `PRESS <button>`: Presses the given controller button.
 /// - `RELEASE <button>`: Releases the given controller button.
 /// - `RESET`: Resets the emulator.
@@ -28,6 +52,9 @@ use nes_core::{Button, Command, NesCore};
 /// - A command is not recognized.
 /// - A command is missing required arguments (e.g. `WAIT` without a frame count).
 /// - An invalid frame count or button name is provided.
+/// - A `WAIT` would push the script's total past [`MAX_MACRO_FRAMES`]. The
+///   check happens before any of that line's frames run, and commands on
+///   earlier lines have already taken effect.
 /// - The underlying [`NesCore`] fails to execute a command.
 ///
 /// **Performance optimization:** Iterators are used instead of `collect::<Vec<&str>>()` to parse parts of the line.
@@ -87,6 +114,13 @@ pub fn execute_macro_script(
             let frames: u64 = arg
                 .parse()
                 .map_err(|_| format!("Line {}: Invalid frame count '{}'", line_num + 1, arg))?;
+            if reserve_frames(frames_elapsed, frames).is_none() {
+                let line_no = line_num + 1;
+                return Err(format!(
+                    "Line {line_no}: WAIT {frames} exceeds the macro frame budget \
+                     ({frames_elapsed} of {MAX_MACRO_FRAMES} frames already used)"
+                ));
+            }
             for _ in 0..frames {
                 core.execute(Command::StepFrame)
                     .map_err(|e| format!("Line {}: Core error: {}", line_num + 1, e))?;
@@ -298,6 +332,71 @@ mod tests {
         let elapsed2 = execute_macro_script(&mut core, script2, None).unwrap();
         assert_eq!(elapsed2, 0);
         assert_eq!(core.controller_bits(), Button::Start.bit_mask());
+    }
+
+    #[test]
+    fn test_reserve_frames_boundaries() {
+        assert_eq!(reserve_frames(0, 0), Some(0));
+        assert_eq!(reserve_frames(0, MAX_MACRO_FRAMES), Some(MAX_MACRO_FRAMES));
+        assert_eq!(reserve_frames(0, MAX_MACRO_FRAMES + 1), None);
+        assert_eq!(reserve_frames(MAX_MACRO_FRAMES, 0), Some(MAX_MACRO_FRAMES));
+        assert_eq!(reserve_frames(MAX_MACRO_FRAMES, 1), None);
+        assert_eq!(reserve_frames(1, u64::MAX), None);
+        assert_eq!(reserve_frames(u64::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn test_budget_matches_verus_model() {
+        let proof = include_str!("../../nes-proof/src/macro_budget.rs");
+        let line = proof
+            .lines()
+            .find(|l| l.contains("const MAX_MACRO_FRAMES"))
+            .expect("proof declares MAX_MACRO_FRAMES");
+        let value: u64 = line
+            .rsplit('=')
+            .next()
+            .expect("constant has a value")
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .expect("constant parses as u64");
+        assert_eq!(value, MAX_MACRO_FRAMES);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_reserve_frames_never_exceeds_budget(elapsed in 0..=MAX_MACRO_FRAMES, frames: u64) {
+            match reserve_frames(elapsed, frames) {
+                Some(total) => {
+                    proptest::prop_assert!(total <= MAX_MACRO_FRAMES);
+                    proptest::prop_assert_eq!(total, elapsed + frames);
+                }
+                None => proptest::prop_assert!(u128::from(elapsed) + u128::from(frames) > u128::from(MAX_MACRO_FRAMES)),
+            }
+        }
+    }
+
+    #[test]
+    fn test_wait_u64_max_is_rejected_without_stepping() {
+        let mut core = NesCore::new();
+        let initial_frames = core.ppu_frame_counter();
+        let err = execute_macro_script(&mut core, "WAIT 18446744073709551615", None).unwrap_err();
+        assert!(err.contains("Line 1"), "{err}");
+        assert!(err.contains("exceeds the macro frame budget"), "{err}");
+        assert_eq!(core.ppu_frame_counter(), initial_frames);
+    }
+
+    #[test]
+    fn test_wait_budget_is_cumulative_across_lines() {
+        let mut core = NesCore::new();
+        let initial_frames = core.ppu_frame_counter();
+        let script = format!("WAIT 3\nWAIT {MAX_MACRO_FRAMES}");
+        let err = execute_macro_script(&mut core, &script, None).unwrap_err();
+        assert!(err.contains("Line 2"), "{err}");
+        assert!(err.contains("3 of"), "{err}");
+        // Line 1 ran; line 2 was refused before stepping any frame.
+        assert_eq!(core.ppu_frame_counter(), initial_frames + 3);
     }
 
     #[test]
