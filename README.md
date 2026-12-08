@@ -36,6 +36,11 @@ cargo test --workspace --all-targets --all-features
 powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verus-check.ps1
 ```
 
+CI verifies every file in `crates/nes-proof/src` (except `lib.rs`) on Linux
+with a pinned Verus release (`VERUS_TAG` in `.github/workflows/ci.yml`) via
+`scripts/install-verus.sh` and `scripts/verus-check.sh`. A proof failure fails
+the build. New proof files are picked up automatically.
+
 Coverage locally (same format uploaded in CI):
 
 ```powershell
