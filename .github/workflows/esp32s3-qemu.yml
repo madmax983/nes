@@ -78,6 +78,12 @@ jobs:
         uses: esp-rs/xtensa-toolchain@v1.7.0
         with:
           buildtargets: esp32s3
+          # Pinned: Xtensa Rust 1.100.0.0 (released 2026-12-09) puts the
+          # literal pool of esp-hal's `__pre_init` (in .rwtext) into a bare
+          # `.literal` section linked after it, and the link fails with
+          # "dangerous relocation: l32r: literal placed after use". Bump
+          # deliberately, together with esp-hal.
+          version: 1.97.0.0
 
       - name: Install esptool
         run: pip install esptool
