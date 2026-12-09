@@ -442,6 +442,15 @@ impl Mmc5 {
         }
     }
 
+    /// The whole `$6000..=$7FFF` window as [`Self::read_prg_ram`] reads it,
+    /// as one 8 KiB slice (`None` if the backing memory is too short, in
+    /// which case callers read byte by byte).
+    #[must_use]
+    pub fn prg_ram_window(&self) -> Option<&[u8]> {
+        let bank = usize::from(self.prg_ram_bank) % self.prg_ram_bank_count.max(1);
+        super::banked_slot(&self.prg_ram, bank, PRG_BANK_8K, 0)
+    }
+
     /// Reads the `$6000..=$7FFF` window (PRG-RAM bank `$5113`) for the CPU bus, or
     /// `None` when `addr` is outside it.
     #[must_use]
@@ -755,6 +764,34 @@ impl Mmc5 {
         self.irq_pending && self.irq_enabled
     }
 
+    /// [`Self::on_ppu_dot`] for each of dots `first..=last` of one scanline.
+    /// Only dot 0 (which can only be `first`) moves the scanline counter;
+    /// every other dot just re-latches `rendering_enabled` and the 8x16 flag,
+    /// which is idempotent, so the first and last dots stand in for the span.
+    pub fn on_ppu_dot_span(
+        &mut self,
+        scanline: u16,
+        first: u16,
+        last: u16,
+        rendering_enabled: bool,
+        ppu_ctrl: u8,
+    ) {
+        if first > last {
+            return;
+        }
+        self.on_ppu_dot(scanline, first, rendering_enabled, ppu_ctrl);
+        if last > first {
+            self.on_ppu_dot(scanline, last, rendering_enabled, ppu_ctrl);
+        }
+    }
+
+    /// Whether the next [`Self::on_ppu_dot`] with this `ppu_ctrl` flips the
+    /// 8x16 background-CHR latch (and so needs a CHR re-sync right after it).
+    #[must_use]
+    pub fn sprite_latch_flips(&self, ppu_ctrl: u8) -> bool {
+        (ppu_ctrl & 0x20 != 0) != self.sprite_8x16
+    }
+
     /// Advances the scanline IRQ / in-frame tracking for a single PPU dot.
     ///
     /// The real MMC5 detects scanlines by watching PPU fetches; this core
@@ -802,6 +839,23 @@ impl Mapper for Mmc5 {
             return 0xFF;
         }
         self.read_prg_high(addr)
+    }
+
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        match self.prg_slot_source(slot.min(3)) {
+            PrgSource::Rom(bank) => super::banked_slot(
+                &self.prg_rom,
+                bank % self.prg_bank_count_8k.max(1),
+                PRG_BANK_8K,
+                0,
+            ),
+            PrgSource::Ram(bank) => super::banked_slot(
+                &self.prg_ram,
+                bank % self.prg_ram_bank_count.max(1),
+                PRG_BANK_8K,
+                0,
+            ),
+        }
     }
 
     fn write_prg(&mut self, addr: u16, value: u8) {

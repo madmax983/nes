@@ -138,6 +138,15 @@ impl Mapper for ColorDreams {
         self.prg_rom[offset]
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        super::banked_slot(
+            &self.prg_rom,
+            usize::from(self.selected_prg_bank),
+            PRG_BANK_32K,
+            slot,
+        )
+    }
+
     fn write_prg(&mut self, _addr: u16, value: u8) {
         let prg_select = usize::from(value & 0x03);
         let chr_select = usize::from((value >> 4) & 0x0F);

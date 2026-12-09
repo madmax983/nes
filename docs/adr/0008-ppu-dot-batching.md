@@ -115,7 +115,7 @@ and the CPU (18%) are now the next largest items.
   resolves each background tile once per scanline instead of checking the
   tile cache on every pixel. Batching them would need the mapper to predict
   its next IRQ or latch event, which is the natural next step for those
-  mappers.
+  mappers. (Done in ADR 0009, which feeds the hooks whole spans instead.)
 - A game that writes PPU registers in the middle of visible scanlines
   invalidates the line buffers on each write. That refills the rest of the
   line (at most 32 tiles), so heavy mid-line writing costs more than before

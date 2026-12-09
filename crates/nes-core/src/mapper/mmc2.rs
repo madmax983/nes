@@ -281,6 +281,17 @@ impl Mapper for Mmc2 {
         self.prg_rom[bank * PRG_BANK_8K + within]
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let last = self.prg_bank_count_8k - 1;
+        let bank = match slot {
+            0 => self.normalize_prg_bank(self.prg_bank),
+            1 => last - 2,
+            2 => last - 1,
+            _ => last,
+        };
+        super::banked_slot(&self.prg_rom, bank, PRG_BANK_8K, 0)
+    }
+
     fn write_prg(&mut self, addr: u16, value: u8) {
         if addr < 0x8000 {
             return;

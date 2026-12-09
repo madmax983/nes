@@ -92,6 +92,43 @@ fn sprite_stress_frame_warm(bencher: divan::Bencher) {
     });
 }
 
+/// Mapper IRQ stress ROMs (built by `nes-test-harness`'s
+/// `build_mapper_irq_stress_roms`): the sprite-stress workload plus a chain
+/// of mid-frame IRQs that move the scroll and swap CHR banks, on the three
+/// mappers whose IRQ watches PPU dots. Measures the dot-hook path and the
+/// cost of mapper register writes (bank re-sync).
+const IRQ_STRESS_ROMS: [(&str, &[u8]); 3] = [
+    (
+        "mmc3",
+        include_bytes!("../../../roms/homebrew/irq_stress_mmc3.nes"),
+    ),
+    (
+        "fme7",
+        include_bytes!("../../../roms/homebrew/irq_stress_fme7.nes"),
+    ),
+    (
+        "mmc5",
+        include_bytes!("../../../roms/homebrew/irq_stress_mmc5.nes"),
+    ),
+];
+
+#[divan::bench(args = ["mmc3", "fme7", "mmc5"])]
+fn mapper_irq_frame_warm(bencher: divan::Bencher, mapper: &str) {
+    let rom = IRQ_STRESS_ROMS
+        .iter()
+        .find(|(name, _)| *name == mapper)
+        .map(|(_, rom)| *rom)
+        .unwrap();
+    let mut core = NesCore::new();
+    core.load_ines_rom(rom).unwrap();
+    for _ in 0..120 {
+        core.execute(Command::StepFrame).unwrap();
+    }
+    bencher.bench_local(|| {
+        core.execute(Command::StepFrame).unwrap();
+    });
+}
+
 /// Scanline throughput — one 341-dot scanline.
 ///
 /// Isolates per-scanline work (sprite evaluation, overflow check)

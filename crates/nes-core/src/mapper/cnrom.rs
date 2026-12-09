@@ -121,6 +121,10 @@ impl Mapper for Cnrom {
         self.prg_rom[self.prg_offset_for(addr)]
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        super::mirrored_slot(&self.prg_rom, slot)
+    }
+
     fn write_prg(&mut self, _addr: u16, value: u8) {
         self.selected_chr_bank = (usize::from(value) % self.chr_bank_count) as u8;
     }

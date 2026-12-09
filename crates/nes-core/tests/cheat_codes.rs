@@ -139,3 +139,82 @@ fn state_hash_differentiates_cheat_code_variations() {
         "All cheat code variations should produce unique state hashes"
     );
 }
+
+/// Game Genie alphabet: every string of 6 or 8 of these letters decodes.
+const GG_LETTERS: &[u8; 16] = b"APZLGITYEOXUKSVN";
+
+/// `count` codes: random 8-letter codes plus single-letter mutations of
+/// them, so several codes often share an address (in different order).
+fn cheat_code_set(seed: u64, count: usize) -> Vec<CheatCode> {
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut codes: Vec<CheatCode> = Vec::new();
+    while codes.len() < count {
+        let mut letters: Vec<u8> = (0..8).map(|_| GG_LETTERS[(next() % 16) as usize]).collect();
+        for _ in 0..3 {
+            let raw = String::from_utf8(letters.clone()).expect("ASCII");
+            codes.push(raw.parse().expect("every GG-alphabet string decodes"));
+            let position = (next() % 8) as usize;
+            letters[position] = GG_LETTERS[(next() % 16) as usize];
+        }
+    }
+    codes
+}
+
+/// The bank-switched PRG image after cheat codes equals the raw image with
+/// the codes applied per byte, in order (later codes win), for MMC3 bank
+/// switching. Guards the slot-copy PRG sync, which patches cheat bytes
+/// after copying whole banks.
+#[test]
+fn cheat_codes_patch_bank_copied_prg_like_per_byte_reads() {
+    let mut rom = sample_ines(4, 8);
+    for (index, byte) in rom[16..].iter_mut().enumerate() {
+        *byte = (index as u32).wrapping_mul(2_654_435_761).rotate_left(5) as u8;
+    }
+    let mut shared_addresses = 0;
+    for seed in 1..=12_u64 {
+        let codes = cheat_code_set(seed, 24);
+        shared_addresses += codes
+            .iter()
+            .enumerate()
+            .filter(|(i, code)| codes[..*i].iter().any(|c| c.address() == code.address()))
+            .count();
+        let mut plain = NesCore::new();
+        let mut cheated = NesCore::new();
+        plain.load_ines_rom(&rom).expect("MMC3 ROM loads");
+        cheated.load_ines_rom(&rom).expect("MMC3 ROM loads");
+        for code in &codes {
+            cheated.add_cheat_code(code.raw()).expect("code decodes");
+        }
+        // Bank switches: PRG mode, R6, R7 with seed-dependent banks.
+        for (addr, value) in [
+            (0x8000, 0x06 | ((seed as u8 & 1) << 6)),
+            (0x8001, seed as u8),
+            (0x8000, 0x07),
+            (0x8001, (seed as u8).wrapping_mul(3)),
+        ] {
+            plain.write_cpu_bus(addr, value);
+            cheated.write_cpu_bus(addr, value);
+        }
+        for addr in 0x8000_u16..=0xFFFF {
+            let raw = plain.read_memory(addr);
+            let expected = codes
+                .iter()
+                .rfind(|code| {
+                    code.address() == addr && code.compare().is_none_or(|compare| compare == raw)
+                })
+                .map_or(raw, CheatCode::value);
+            assert_eq!(
+                cheated.read_memory(addr),
+                expected,
+                "seed {seed} at ${addr:04X}"
+            );
+        }
+    }
+    assert!(shared_addresses > 0, "some codes must share an address");
+}

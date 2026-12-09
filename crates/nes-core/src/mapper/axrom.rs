@@ -100,6 +100,15 @@ impl Mapper for Axrom {
         self.prg_rom[offset]
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        super::banked_slot(
+            &self.prg_rom,
+            usize::from(self.selected_bank),
+            PRG_BANK_32K,
+            slot,
+        )
+    }
+
     fn write_prg(&mut self, _addr: u16, value: u8) {
         self.selected_bank = (value & 0x07) % self.bank_count;
         self.selected_nametable_bank = (value >> 4) & 0x01;

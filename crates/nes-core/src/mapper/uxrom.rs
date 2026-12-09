@@ -104,6 +104,15 @@ impl Mapper for Uxrom {
         }
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let bank = if slot < 2 {
+            self.selected_bank
+        } else {
+            self.last_bank()
+        };
+        super::banked_slot(&self.prg_rom, bank, PRG_BANK_BYTES, slot)
+    }
+
     fn write_prg(&mut self, _addr: u16, value: u8) {
         self.selected_bank = usize::from(value) % self.bank_count;
     }
