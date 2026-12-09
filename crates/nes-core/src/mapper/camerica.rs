@@ -112,6 +112,15 @@ impl Mapper for Camerica {
         }
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let bank = if slot < 2 {
+            self.selected_bank
+        } else {
+            self.last_bank()
+        };
+        super::banked_slot(&self.prg_rom, bank, PRG_BANK_16K, slot)
+    }
+
     fn write_prg(&mut self, addr: u16, value: u8) {
         // Only $C000-$FFFF selects the switchable bank; writes to $8000-$BFFF
         // are ignored on submapper-0 boards.

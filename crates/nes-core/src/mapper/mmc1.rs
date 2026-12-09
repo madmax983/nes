@@ -144,6 +144,34 @@ impl Mmc1 {
         bank * Self::PRG_BANK_BYTES
     }
 
+    /// The 16 KiB bank mapped at `$8000` (`low`) or `$C000`.
+    fn prg_bank_for(&self, low: bool) -> usize {
+        let bank_count = self.prg_bank_count.max(1);
+        let prg_mode = (self.control >> 2) & 0b11;
+        let selected = usize::from(self.selected_prg_bank) % bank_count;
+
+        match prg_mode {
+            0 | 1 => {
+                let lower = (selected & !1) % bank_count;
+                if low { lower } else { (lower + 1) % bank_count }
+            }
+            2 => {
+                if low {
+                    0
+                } else {
+                    selected
+                }
+            }
+            _ => {
+                if low {
+                    selected
+                } else {
+                    bank_count - 1
+                }
+            }
+        }
+    }
+
     fn read_bank(&self, bank: usize, addr: u16) -> u8 {
         let within_bank = (addr as usize) & 0x3FFF;
         self.prg_rom[self.bank_offset(bank) + within_bank]
@@ -152,36 +180,16 @@ impl Mmc1 {
 
 impl Mapper for Mmc1 {
     fn read_prg(&self, addr: u16) -> u8 {
-        let bank_count = self.prg_bank_count.max(1);
-        let prg_mode = (self.control >> 2) & 0b11;
-        let selected = usize::from(self.selected_prg_bank) % bank_count;
+        self.read_bank(self.prg_bank_for(addr < 0xC000), addr)
+    }
 
-        let bank = match prg_mode {
-            0 | 1 => {
-                let lower = (selected & !1) % bank_count;
-                if addr < 0xC000 {
-                    lower
-                } else {
-                    (lower + 1) % bank_count
-                }
-            }
-            2 => {
-                if addr < 0xC000 {
-                    0
-                } else {
-                    selected
-                }
-            }
-            _ => {
-                if addr < 0xC000 {
-                    selected
-                } else {
-                    bank_count - 1
-                }
-            }
-        };
-
-        self.read_bank(bank, addr)
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        super::banked_slot(
+            &self.prg_rom,
+            self.prg_bank_for(slot < 2),
+            Self::PRG_BANK_BYTES,
+            slot,
+        )
     }
 
     fn write_prg(&mut self, addr: u16, value: u8) {

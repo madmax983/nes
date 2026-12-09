@@ -424,6 +424,60 @@ impl Mmc3 {
         self.prev_a12 = a12;
     }
 
+    /// [`Self::on_ppu_dot`] for each of dots `first..=last` of one scanline,
+    /// in order. Lines and frames where A12 stays low (rendering off, or
+    /// post-render/vblank) only lengthen the low run, so they skip the
+    /// per-dot A12 reconstruction.
+    pub fn on_ppu_dot_span(
+        &mut self,
+        scanline: u16,
+        first: u16,
+        last: u16,
+        rendering_enabled: bool,
+        ppu_ctrl: u8,
+    ) {
+        if first > last {
+            return;
+        }
+        let is_rendering_line = scanline < 240 || scanline == 261;
+        if !rendering_enabled || !is_rendering_line {
+            self.a12_low_run(last - first + 1);
+            return;
+        }
+        // The fetch windows of `a12_high`: in a window that reads the low
+        // pattern table (or no pattern table) A12 stays low for every dot,
+        // so the run only lengthens; elsewhere step dot by dot.
+        let bg_high = ppu_ctrl & PPUCTRL_BG_TABLE_ADDR != 0;
+        let sprite_high = ppu_ctrl & (PPUCTRL_SPRITE_TABLE_ADDR | PPUCTRL_SPRITE_SIZE_8X16) != 0;
+        let windows: [(u16, u16, bool); 5] = [
+            (0, 0, false),
+            (1, 256, bg_high),
+            (257, 320, sprite_high),
+            (321, 336, bg_high),
+            (337, 340, false),
+        ];
+        for (start, end, may_be_high) in windows {
+            let lo = first.max(start);
+            let hi = last.min(end);
+            if lo > hi {
+                continue;
+            }
+            if may_be_high {
+                for dot in lo..=hi {
+                    self.on_ppu_dot(scanline, dot, rendering_enabled, ppu_ctrl);
+                }
+            } else {
+                self.a12_low_run(hi - lo + 1);
+            }
+        }
+    }
+
+    /// `dots` calls of [`Self::on_ppu_dot`] that all see A12 low.
+    fn a12_low_run(&mut self, dots: u16) {
+        self.a12_low_dots = self.a12_low_dots.saturating_add(dots);
+        self.prev_a12 = false;
+    }
+
     /// Clocks the MMC3 scanline counter using the canonical MMC3B/C sequence.
     ///
     /// From the nesdev "MMC3" wiki (IRQ operation):
@@ -548,6 +602,18 @@ impl Mmc3 {
         }
     }
 
+    /// The whole `$6000..=$7FFF` window as [`Self::read_prg_ram`] reads it,
+    /// as one 8 KiB slice (`None` if the backing memory is too short, in
+    /// which case callers read byte by byte).
+    #[must_use]
+    pub fn prg_ram_window(&self) -> Option<&[u8]> {
+        if self.prg_ram_enabled {
+            self.prg_ram.get(..PRG_RAM_BYTES)
+        } else {
+            Some(&super::PRG_RAM_OPEN_BUS)
+        }
+    }
+
     /// Reads PRG-RAM for the CPU bus, or `None` when `addr` is outside the
     /// `$6000..=$7FFF` window.
     #[must_use]
@@ -579,6 +645,11 @@ impl Mapper for Mmc3 {
         let slot = ((usize::from(addr) - 0x8000) / PRG_BANK_8K).min(3);
         let bank = self.prg_bank_for_slot(slot);
         self.read_prg_bank(bank, addr)
+    }
+
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let bank = self.prg_bank_for_slot(slot.min(3));
+        super::banked_slot(&self.prg_rom, usize::from(bank), PRG_BANK_8K, 0)
     }
 
     fn write_prg(&mut self, addr: u16, value: u8) {

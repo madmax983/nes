@@ -65,6 +65,10 @@ impl Mapper for Nrom {
         self.prg_rom[self.offset_for(addr)]
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        super::mirrored_slot(&self.prg_rom, slot)
+    }
+
     fn write_prg(&mut self, _addr: u16, _value: u8) {
         // NROM has fixed PRG bank mapping and ignores bank-select writes.
     }

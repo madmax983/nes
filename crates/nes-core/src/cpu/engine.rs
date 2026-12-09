@@ -243,6 +243,20 @@ impl Cpu {
         self.memory[normalize_cpu_addr(addr) as usize] = value;
     }
 
+    /// Copies `bytes` into the CPU memory image starting at `addr`, for the
+    /// cartridge windows (`$4020..=$FFFF`), which are not mirrored, so this
+    /// equals one [`Self::write_byte`] per byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `addr` is below `$4020` or the block runs past `$FFFF`
+    /// (a caller bug: only whole mapper windows are copied).
+    pub fn write_block(&mut self, addr: u16, bytes: &[u8]) {
+        assert!(addr >= 0x4020, "write_block is for cartridge space");
+        let start = usize::from(addr);
+        self.memory[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// Captures register snapshot including 2KB work RAM.
     ///
     /// ## Examples

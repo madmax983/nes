@@ -14,12 +14,13 @@ use serde::{Deserialize, Serialize};
 use crate::apu::{Apu, ApuSnapshot, DmcDmaRequest};
 use crate::cheat_codes::{CheatCode, CheatCodeError};
 use crate::cpu::{Cpu, CpuBusAccess, CpuError, CpuMmioRead, CpuSnapshot, CpuWrite};
+use crate::mapper::Mapper as _;
 use crate::mapper::{
     Axrom, AxromState, Camerica, CamericaState, Cnrom, CnromState, ColorDreams, ColorDreamsState,
     Fme7, Fme7State, Gxrom, GxromState, Mmc1, Mmc1State, Mmc2, Mmc2State, Mmc3, Mmc3State, Mmc4,
-    Mmc4State, Mmc5, Mmc5State, Namco108, Namco108State, Nrom, Uxrom, UxromState,
+    Mmc4State, Mmc5, Mmc5State, Namco108, Namco108State, Nrom, PRG_SLOT_BYTES, Uxrom, UxromState,
 };
-use crate::ppu::{CHR_FETCH_BUF_LEN, Ppu, PpuSnapshot};
+use crate::ppu::{CHR_FETCH_BUF_LEN, DotSpan, Ppu, PpuSnapshot};
 use crate::rom::{NametableMirroring, RomError, parse_ines};
 use crate::scheduler::{Scheduler, SchedulerSnapshot};
 
@@ -356,6 +357,47 @@ impl LoadedMapper {
         }
     }
 
+    /// See [`Mapper::prg_slot`].
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        match self {
+            Self::Nrom(mapper) => mapper.prg_slot(slot),
+            Self::Uxrom(mapper) => mapper.prg_slot(slot),
+            Self::Mmc1(mapper) => mapper.prg_slot(slot),
+            Self::Cnrom(mapper) => mapper.prg_slot(slot),
+            Self::Axrom(mapper) => mapper.prg_slot(slot),
+            Self::Gxrom(mapper) => mapper.prg_slot(slot),
+            Self::Mmc3(mapper) => mapper.prg_slot(slot),
+            Self::ColorDreams(mapper) => mapper.prg_slot(slot),
+            Self::Camerica(mapper) => mapper.prg_slot(slot),
+            Self::Namco108(mapper) => mapper.prg_slot(slot),
+            Self::Fme7(mapper) => mapper.prg_slot(slot),
+            Self::Mmc2(mapper) => mapper.prg_slot(slot),
+            Self::Mmc4(mapper) => mapper.prg_slot(slot),
+            Self::Mmc5(mapper) => mapper.prg_slot(slot),
+        }
+    }
+
+    /// Whether [`Self::read_prg_ram`] answers for `$6000..=$7FFF` at all.
+    /// Must list every variant `read_prg_ram` handles.
+    fn has_prg_ram_window(&self) -> bool {
+        matches!(
+            self,
+            Self::Mmc3(_) | Self::Fme7(_) | Self::Mmc4(_) | Self::Mmc5(_)
+        )
+    }
+
+    /// The `$6000..=$7FFF` window as one slice, when the mapper can give it
+    /// (see `prg_ram_window` on the mappers with work RAM).
+    fn prg_ram_window(&self) -> Option<&[u8]> {
+        match self {
+            Self::Mmc3(mapper) => mapper.prg_ram_window(),
+            Self::Fme7(mapper) => mapper.prg_ram_window(),
+            Self::Mmc4(mapper) => mapper.prg_ram_window(),
+            Self::Mmc5(mapper) => mapper.prg_ram_window(),
+            _ => None,
+        }
+    }
+
     /// Reads a byte from cartridge PRG-RAM (`$6000..=$7FFF`), or `None` when the
     /// mapper has no work RAM at `addr`. Mappers without PRG-RAM return `None`
     /// so the CPU flat image at `$6000..=$7FFF` is left untouched.
@@ -502,6 +544,37 @@ impl LoadedMapper {
     #[must_use]
     fn has_ppu_dot_hooks(&self) -> bool {
         matches!(self, Self::Mmc3(_) | Self::Fme7(_) | Self::Mmc5(_))
+    }
+
+    /// [`Self::on_ppu_dot`] for each of dots `first..=last` of `scanline`.
+    fn on_ppu_dot_span(&mut self, span: DotSpan, rendering_enabled: bool, ppu_ctrl: u8) {
+        let DotSpan {
+            scanline,
+            first,
+            last,
+        } = span;
+        match self {
+            Self::Mmc3(mapper) => {
+                mapper.on_ppu_dot_span(scanline, first, last, rendering_enabled, ppu_ctrl);
+            }
+            Self::Fme7(mapper) => {
+                mapper.on_ppu_dot_span(scanline, first, last, rendering_enabled, ppu_ctrl);
+            }
+            Self::Mmc5(mapper) => {
+                mapper.on_ppu_dot_span(scanline, first, last, rendering_enabled, ppu_ctrl);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the next [`Self::on_ppu_dot`] with this `ppu_ctrl` makes
+    /// [`Self::take_chr_bg_dirty`] true. The core then steps that dot alone,
+    /// so the CHR re-sync lands right after it, as in the per-dot loop.
+    fn dot_hook_flips_chr(&self, ppu_ctrl: u8) -> bool {
+        match self {
+            Self::Mmc5(mapper) => mapper.sprite_latch_flips(ppu_ctrl),
+            _ => false,
+        }
     }
 
     fn on_ppu_dot(&mut self, scanline: u16, dot: u16, rendering_enabled: bool, ppu_ctrl: u8) {
@@ -1901,12 +1974,26 @@ impl NesCore {
         )))
     }
 
+    /// Re-materializes the CPU's flat `$8000-$FFFF` image (and the
+    /// `$6000-$7FFF` work-RAM window) from the mapper after a bank change.
+    ///
+    /// Runs after every mapper register write, so it copies whole 8 KiB
+    /// slots ([`LoadedMapper::prg_slot`]) rather than calling `read_prg`
+    /// 32 Ki times; the result is the same byte for byte, cheat codes
+    /// included (see `mapper::batch_tests` and the `cheat_codes` tests).
     fn sync_mapper_prg_window(&mut self) {
         if let Some(mapper) = self.mapper.as_ref() {
-            for addr in 0x8000..=0xFFFF {
-                let value = self.apply_cheat_codes(addr, mapper.read_prg(addr));
-                self.cpu.write_byte(addr, value);
+            for slot in 0..4_u16 {
+                let base = 0x8000 + slot * PRG_SLOT_BYTES as u16;
+                if let Some(bytes) = mapper.prg_slot(usize::from(slot)) {
+                    self.cpu.write_block(base, bytes);
+                } else {
+                    for addr in base..=base + (PRG_SLOT_BYTES as u16 - 1) {
+                        self.cpu.write_byte(addr, mapper.read_prg(addr));
+                    }
+                }
             }
+            self.reapply_cheat_codes(0x8000..=0xFFFF);
         }
         // Materialize the $6000-$7FFF PRG-RAM window for mappers that expose
         // work RAM. Mappers without WRAM return `None` for every address, so
@@ -1918,11 +2005,50 @@ impl NesCore {
         let Some(mapper) = self.mapper.as_ref() else {
             return;
         };
-        for addr in 0x6000..=0x7FFF {
-            if let Some(raw) = mapper.read_prg_ram(addr) {
-                let value = self.apply_cheat_codes(addr, raw);
-                self.cpu.write_byte(addr, value);
+        if !mapper.has_prg_ram_window() {
+            return;
+        }
+        if let Some(bytes) = mapper.prg_ram_window() {
+            self.cpu.write_block(0x6000, bytes);
+        } else {
+            for addr in 0x6000..=0x7FFF {
+                if let Some(raw) = mapper.read_prg_ram(addr) {
+                    self.cpu.write_byte(addr, raw);
+                }
             }
+        }
+        self.reapply_cheat_codes(0x6000..=0x7FFF);
+    }
+
+    /// Re-materializes one `$6000-$7FFF` byte after a CPU write to it. A
+    /// work-RAM write changes only the byte it addresses, so this equals a
+    /// whole-window [`Self::sync_mapper_prg_ram_window`].
+    fn sync_mapper_prg_ram_byte(&mut self, addr: u16) {
+        if let Some(raw) = self.mapper.as_ref().and_then(|m| m.read_prg_ram(addr)) {
+            let value = self.apply_cheat_codes(addr, raw);
+            self.cpu.write_byte(addr, value);
+        }
+    }
+
+    /// Patches the cheat-coded bytes in `range` of the freshly copied (raw)
+    /// CPU image, exactly as [`Self::apply_cheat_codes`] would per byte.
+    fn reapply_cheat_codes(&mut self, range: core::ops::RangeInclusive<u16>) {
+        for index in 0..self.cheat_codes.len() {
+            let addr = self.cheat_codes[index].address();
+            if !range.contains(&addr) {
+                continue;
+            }
+            // Every code at this address has been applied once the first of
+            // them is seen, so later codes at the same address are skipped.
+            if self.cheat_codes[..index]
+                .iter()
+                .any(|code| code.address() == addr)
+            {
+                continue;
+            }
+            let raw = self.cpu.read_byte(addr);
+            let value = self.apply_cheat_codes(addr, raw);
+            self.cpu.write_byte(addr, value);
         }
     }
 
@@ -2127,10 +2253,10 @@ impl NesCore {
             self.sync_mapper_chr_window();
         }
         if prg_ram_write_needed {
-            // Re-materialize the $6000-$7FFF window so a subsequent CPU read
+            // Re-materialize the written byte so a subsequent CPU read
             // observes the mapper's stored byte (respecting write protection /
             // chip-enable), rather than the raw flat write.
-            self.sync_mapper_prg_ram_window();
+            self.sync_mapper_prg_ram_byte(addr);
         }
         if expansion_write_needed {
             // An MMC5 register write can change PRG/CHR banking, mirroring, and
@@ -2280,9 +2406,9 @@ impl NesCore {
         // and MMC5 do); every other mapper skips two enum dispatches per dot.
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
 
-        if dot_hooks || self.ppu.records_chr_fetches() {
-            // Mappers that observe the PPU dot by dot (scanline IRQ counters,
-            // MMC5 sprite latch, MMC2/MMC4 CHR latch) interleave with every dot.
+        if self.ppu.records_chr_fetches() {
+            // The MMC2/MMC4 CHR latch reacts to individual pattern fetches,
+            // so it interleaves with every dot.
             for _ in 0..cycles {
                 let dmc_request = self.apu.step_cpu_cycle(self.paused);
                 for _ in 0..3 {
@@ -2299,22 +2425,57 @@ impl NesCore {
             return;
         }
 
-        // No mapper watches the PPU, and the APU never reads PPU state (nor
-        // the PPU APU state), so the burst's dots can run in one batch after
-        // the APU cycles. The batch is flushed before a DMC DMA, which reads
-        // the CPU bus and stalls with its own per-dot PPU steps, so the PPU
-        // is exactly where the per-cycle loop would have it at that point.
+        // The APU never reads PPU or mapper state (nor they APU state), so
+        // the burst's dots can run in one batch after the APU cycles. The
+        // batch is flushed before a DMC DMA, which reads the CPU bus and
+        // stalls with its own per-dot PPU steps, so the PPU and mapper are
+        // exactly where the per-cycle loop would have them at that point.
         let mut dots = 0_u32;
         for _ in 0..cycles {
             let dmc_request = self.apu.step_cpu_cycle(self.paused);
             dots += 3;
             if let Some(request) = dmc_request {
-                self.ppu.step_dots(dots);
+                self.step_dots_batched(dots, dot_hooks);
                 dots = 0;
                 self.apply_dmc_dma_request(request);
             }
         }
-        self.ppu.step_dots(dots);
+        self.step_dots_batched(dots, dot_hooks);
+    }
+
+    /// Runs `dots` PPU dots in spans, and when the mapper has dot hooks
+    /// (MMC3/FME-7/MMC5 IRQ counters, MMC5 sprite latch) feeds it each span.
+    ///
+    /// Equivalent to `step_dot` + `run_mapper_dot_hooks` per dot: inside a
+    /// burst no CPU write lands, so PPUCTRL and PPUMASK (the hooks' only
+    /// inputs besides the position) are constant; the hooks only change
+    /// mapper IRQ state, which the CPU samples after the instruction; and
+    /// the one hook that changes what the PPU renders (the MMC5 8x16 CHR
+    /// latch) is stepped alone, so its re-sync lands after the same dot.
+    fn step_dots_batched(&mut self, mut dots: u32, dot_hooks: bool) {
+        if !dot_hooks {
+            self.ppu.step_dots(dots);
+            return;
+        }
+        let rendering = self.ppu.rendering_enabled_for_mapper_irq();
+        let ctrl = self.ppu.ctrl();
+        while dots > 0 {
+            if self
+                .mapper
+                .as_ref()
+                .is_some_and(|mapper| mapper.dot_hook_flips_chr(ctrl))
+            {
+                self.ppu.step_dot();
+                self.run_mapper_dot_hooks();
+                dots -= 1;
+                continue;
+            }
+            let span = self.ppu.step_span(dots);
+            if let Some(mapper) = self.mapper.as_mut() {
+                mapper.on_ppu_dot_span(span, rendering, ctrl);
+            }
+            dots -= span.dot_count();
+        }
     }
 
     /// Drains the PPU's per-dot pattern-fetch log into the mapper's CHR tile

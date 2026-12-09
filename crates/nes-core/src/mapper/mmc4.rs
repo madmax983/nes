@@ -276,6 +276,14 @@ impl Mmc4 {
         self.prg_ram[usize::from(addr - PRG_RAM_BASE)] = value;
     }
 
+    /// The whole `$6000..=$7FFF` window as [`Self::read_prg_ram`] reads it,
+    /// as one 8 KiB slice (`None` if the backing memory is too short, in
+    /// which case callers read byte by byte).
+    #[must_use]
+    pub fn prg_ram_window(&self) -> Option<&[u8]> {
+        self.prg_ram.get(..PRG_RAM_BYTES)
+    }
+
     /// Reads PRG-RAM for the CPU bus, or `None` when `addr` is outside the
     /// `$6000..=$7FFF` window.
     #[must_use]
@@ -320,6 +328,15 @@ impl Mapper for Mmc4 {
         };
         let within = (usize::from(addr) - 0x8000) & 0x3FFF;
         self.prg_rom[bank * PRG_BANK_16K + within]
+    }
+
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let bank = if slot < 2 {
+            self.normalize_prg_bank(self.prg_bank)
+        } else {
+            self.prg_bank_count_16k - 1
+        };
+        super::banked_slot(&self.prg_rom, bank, PRG_BANK_16K, slot)
     }
 
     fn write_prg(&mut self, addr: u16, value: u8) {

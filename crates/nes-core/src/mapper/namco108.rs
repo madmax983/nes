@@ -188,6 +188,11 @@ impl Mapper for Namco108 {
         self.prg_rom[bank * PRG_BANK_8K + within]
     }
 
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let bank = self.prg_bank_for_slot(slot.min(3));
+        super::banked_slot(&self.prg_rom, bank, PRG_BANK_8K, 0)
+    }
+
     fn write_prg(&mut self, addr: u16, value: u8) {
         if addr < 0x8000 {
             return;

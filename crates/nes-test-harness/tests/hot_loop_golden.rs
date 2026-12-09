@@ -8,7 +8,9 @@
 //! and say why in the commit.
 
 use nes_core::{Button, Command, NesCore};
-use nes_test_harness::{build_homebrew_rom, build_sprite_stress_rom};
+use nes_test_harness::{
+    IrqMapper, build_homebrew_rom, build_mapper_irq_stress_rom, build_sprite_stress_rom,
+};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0001_0000_01b3;
@@ -90,4 +92,55 @@ fn sprite_stress_save_state_round_trip_is_unchanged() {
     core.load_state(&snapshot);
     run_frames(&mut core, 60, &mut hash);
     check("sprite_stress_save_state", hash, 0x34c1_340a_0f3a_a36a);
+}
+
+/// Per-mapper golden hashes for the IRQ stress ROMs: 300 frames (several
+/// 8x8 <-> 8x16 toggles), then a mid-frame save-state round trip. These
+/// pin the dot-hook mappers (MMC3 A12 counter, FME-7 cycle counter, MMC5
+/// scanline IRQ and 8x16 background CHR latch): an IRQ one dot early or
+/// late moves a scroll split or CHR bank switch and changes the hash.
+fn mapper_irq_hash(mapper: IrqMapper) -> u64 {
+    let rom = build_mapper_irq_stress_rom(mapper).expect("IRQ stress ROM should build");
+    let mut core = NesCore::new();
+    core.load_ines_rom(&rom)
+        .expect("IRQ stress ROM should load");
+    let mut hash = FNV_OFFSET;
+    run_frames(&mut core, 300, &mut hash);
+    let snapshot = core.save_state();
+    let mut discarded = FNV_OFFSET;
+    run_frames(&mut core, 11, &mut discarded);
+    core.load_state(&snapshot);
+    for _ in 0..77 {
+        core.execute(Command::StepScanline).expect("scanline");
+    }
+    hash_frame(&mut core, &mut hash);
+    run_frames(&mut core, 40, &mut hash);
+    hash
+}
+
+#[test]
+fn mmc3_irq_stress_output_is_unchanged() {
+    check(
+        "irq_stress_mmc3",
+        mapper_irq_hash(IrqMapper::Mmc3),
+        0x5ee2_5d44_072a_ce22,
+    );
+}
+
+#[test]
+fn fme7_irq_stress_output_is_unchanged() {
+    check(
+        "irq_stress_fme7",
+        mapper_irq_hash(IrqMapper::Fme7),
+        0x4bda_d38b_9cac_3689,
+    );
+}
+
+#[test]
+fn mmc5_irq_stress_output_is_unchanged() {
+    check(
+        "irq_stress_mmc5",
+        mapper_irq_hash(IrqMapper::Mmc5),
+        0x356e_4730_222a_1233,
+    );
 }

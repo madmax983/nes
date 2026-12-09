@@ -40,6 +40,25 @@ const LAST_SPAN_PIXEL_DOT: u16 = 255;
 /// wraps to the next scanline, so it always goes through `Ppu::step_dot`.
 const LAST_SPAN_LINE_DOT: u16 = DOTS_PER_SCANLINE - 1;
 
+/// Dots `first..=last` of `scanline`, as stepped by one [`Ppu::step_span`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DotSpan {
+    /// Scanline every dot of the span is on.
+    pub scanline: u16,
+    /// First dot stepped.
+    pub first: u16,
+    /// Last dot stepped (`>= first`).
+    pub last: u16,
+}
+
+impl DotSpan {
+    /// Number of dots in the span (at least 1).
+    #[must_use]
+    pub const fn dot_count(self) -> u32 {
+        (self.last - self.first) as u32 + 1
+    }
+}
+
 /// What [`Ppu::step_dots`] does with the run of dots starting at the next dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpanKind {
@@ -928,29 +947,45 @@ impl Ppu {
     /// `nes-proof/src/ppu_span_batch.rs`.
     pub fn step_dots(&mut self, mut dots: u32) {
         while dots > 0 {
-            let kind = self.span_kind();
-            let run = match kind {
-                SpanKind::Single => {
-                    self.step_dot();
-                    dots -= 1;
-                    continue;
-                }
-                SpanKind::Pixels => u32::from(LAST_SPAN_PIXEL_DOT - self.dot).min(dots),
-                SpanKind::SpriteFetch | SpanKind::Idle => {
-                    u32::from(LAST_SPAN_LINE_DOT - self.dot).min(dots)
-                }
-            };
-            // Every span kind guarantees `self.dot` is below its end dot, so
-            // `run >= 1` and `self.dot + run` stays on the current scanline.
-            let first = self.dot + 1;
-            let last = self.dot + run as u16;
-            match kind {
-                SpanKind::Pixels => self.run_pixel_span(first, last),
-                SpanKind::SpriteFetch => self.run_sprite_fetch_span(first, last),
-                SpanKind::Idle | SpanKind::Single => {}
+            dots -= self.step_span(dots).dot_count();
+        }
+    }
+
+    /// Steps the next span of [`Self::step_dots`]: between 1 and `max_dots`
+    /// dots (`max_dots >= 1`), all on one scanline, and returns the
+    /// positions it stepped, which are exactly the `(scanline, dot)` values
+    /// that `step_dot` calls would have left one after another. Lets callers
+    /// that watch dot positions (mapper IRQ counters) follow a batch.
+    pub fn step_span(&mut self, max_dots: u32) -> DotSpan {
+        let kind = self.span_kind();
+        let run = match kind {
+            SpanKind::Single => {
+                self.step_dot();
+                return DotSpan {
+                    scanline: self.scanline,
+                    first: self.dot,
+                    last: self.dot,
+                };
             }
-            self.dot = last;
-            dots -= run;
+            SpanKind::Pixels => u32::from(LAST_SPAN_PIXEL_DOT - self.dot).min(max_dots),
+            SpanKind::SpriteFetch | SpanKind::Idle => {
+                u32::from(LAST_SPAN_LINE_DOT - self.dot).min(max_dots)
+            }
+        };
+        // Every span kind guarantees `self.dot` is below its end dot, so
+        // `run >= 1` and `self.dot + run` stays on the current scanline.
+        let first = self.dot + 1;
+        let last = self.dot + run as u16;
+        match kind {
+            SpanKind::Pixels => self.run_pixel_span(first, last),
+            SpanKind::SpriteFetch => self.run_sprite_fetch_span(first, last),
+            SpanKind::Idle | SpanKind::Single => {}
+        }
+        self.dot = last;
+        DotSpan {
+            scanline: self.scanline,
+            first,
+            last,
         }
     }
 

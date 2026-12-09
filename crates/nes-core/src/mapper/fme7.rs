@@ -244,6 +244,39 @@ impl Fme7 {
         }
     }
 
+    /// [`Self::on_ppu_dot`] `last - first + 1` times, in closed form: the
+    /// counter steps once per three dots, and inside one span the enable
+    /// bits cannot change, so `k` steps are one subtraction plus an
+    /// underflow check.
+    pub fn on_ppu_dot_span(
+        &mut self,
+        scanline: u16,
+        first: u16,
+        last: u16,
+        rendering_enabled: bool,
+        ppu_ctrl: u8,
+    ) {
+        if first > last {
+            return;
+        }
+        let _ = (scanline, rendering_enabled, ppu_ctrl);
+        // `sub_cycle` is always below 3: it starts at 0 and both this and
+        // `on_ppu_dot` only ever leave a remainder mod 3 in it.
+        let dots = u32::from(self.sub_cycle) + u32::from(last - first) + 1;
+        let per_cycle = u32::from(DOTS_PER_CPU_CYCLE);
+        // `dots % 3 < 3`, and `cycles <= 342 / 3`, so both casts are lossless.
+        self.sub_cycle = (dots % per_cycle) as u8;
+        let cycles = (dots / per_cycle) as u16;
+        if cycles == 0 || self.irq_control & IRQ_COUNTER_ENABLE == 0 {
+            return;
+        }
+        let underflow = cycles > self.irq_counter;
+        self.irq_counter = self.irq_counter.wrapping_sub(cycles);
+        if underflow && self.irq_control & IRQ_ENABLE != 0 {
+            self.irq_pending = true;
+        }
+    }
+
     /// Performs one CPU-cycle step of the 16-bit down counter.
     ///
     /// When counting is enabled (reg `0xD` bit 0) the counter decrements by one;
@@ -291,6 +324,21 @@ impl Fme7 {
     fn prg_ram_write(&mut self, addr: u16, value: u8) {
         if self.wram_control & WRAM_SELECT != 0 && self.wram_control & WRAM_ENABLE != 0 {
             self.wram[usize::from(addr - PRG_RAM_BASE)] = value;
+        }
+    }
+
+    /// The whole `$6000..=$7FFF` window as [`Self::read_prg_ram`] reads it,
+    /// as one 8 KiB slice (`None` if the backing memory is too short, in
+    /// which case callers read byte by byte).
+    #[must_use]
+    pub fn prg_ram_window(&self) -> Option<&[u8]> {
+        if self.wram_control & WRAM_SELECT == 0 {
+            let bank = self.normalize_prg_bank(self.wram_control & WRAM_BANK_MASK);
+            super::banked_slot(&self.prg_rom, bank, PRG_BANK_8K, 0)
+        } else if self.wram_control & WRAM_ENABLE != 0 {
+            self.wram.get(..PRG_BANK_8K)
+        } else {
+            Some(&super::PRG_RAM_OPEN_BUS)
         }
     }
 
@@ -368,6 +416,14 @@ impl Mapper for Fme7 {
             _ => self.prg_bank_count_8k - 1,                 // $E000-$FFFF fixed to last
         };
         self.prg_rom[bank * PRG_BANK_8K + within]
+    }
+
+    fn prg_slot(&self, slot: usize) -> Option<&[u8]> {
+        let bank = match slot {
+            0..=2 => self.normalize_prg_bank(self.prg_banks[slot]),
+            _ => self.prg_bank_count_8k - 1,
+        };
+        super::banked_slot(&self.prg_rom, bank, PRG_BANK_8K, 0)
     }
 
     fn write_prg(&mut self, addr: u16, value: u8) {
