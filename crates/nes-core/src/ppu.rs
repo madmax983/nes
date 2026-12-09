@@ -33,6 +33,25 @@ const PRE_RENDER_SCANLINE: u16 = 261;
 const VBLANK_EDGE_DOT: u16 = 1;
 /// Dots 257-320: the sprite pattern fetch window of a rendering scanline.
 const SPRITE_FETCH_DOTS: core::ops::RangeInclusive<u16> = 257..=320;
+/// Last dot a batched pixel span may cover. Dot 256 also increments the
+/// vertical scroll, so it always goes through `Ppu::step_dot`.
+const LAST_SPAN_PIXEL_DOT: u16 = 255;
+/// Last dot a batched sprite-fetch or idle span may cover. The step after it
+/// wraps to the next scanline, so it always goes through `Ppu::step_dot`.
+const LAST_SPAN_LINE_DOT: u16 = DOTS_PER_SCANLINE - 1;
+
+/// What [`Ppu::step_dots`] does with the run of dots starting at the next dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    /// Step one dot through `step_dot`.
+    Single,
+    /// Visible pixels 1-255.
+    Pixels,
+    /// Visible scanline dots 258-340.
+    SpriteFetch,
+    /// Post-render and vblank lines, nothing happens.
+    Idle,
+}
 const RENDER_MASK_BITS: u8 = MASK_SHOW_BG | MASK_SHOW_SPRITES;
 /// Hardware limit of sprites drawn on one scanline.
 const MAX_SPRITES_PER_SCANLINE: usize = 8;
@@ -309,6 +328,12 @@ pub struct Ppu {
     bg_tile_cache: BgTileCache,
     sprite_scanline_cache: SpriteScanlineCache,
     sprite_slot_cache: SpriteSlotCache,
+    /// Per-x sprite colours for the scanline in `sprite_scanline_cache`,
+    /// used by the span renderer.
+    sprite_line: SpriteLineBuffer,
+    /// Background of one scanline under the current render state, used by
+    /// the span renderer.
+    bg_line: BgLineBuffer,
     /// When set, pattern-table fetch addresses are recorded during `step_dot`
     /// so the MMC2/MMC4 CHR tile latch can observe them. Enabled by the core
     /// only for those mappers; all other mappers leave this off, so the render
@@ -367,6 +392,77 @@ struct SpriteScanlineCache {
     key: Option<SpriteScanlineCacheKey>,
     len: usize,
     entries: [SpriteScanlineEntry; MAX_SPRITES_PER_SCANLINE],
+}
+
+/// One scanline of sprite output, flattened from [`SpriteScanlineCache`]:
+/// for each x, the colour of the first opaque sprite pixel in OAM order
+/// (`any`) and of the first opaque front-priority one (`front`); 0 = none.
+/// Valid while `key` equals the sprite cache's key and `mask` is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpriteLineBuffer {
+    key: Option<SpriteScanlineCacheKey>,
+    mask: u8,
+    empty: bool,
+    any: [u8; FRAME_WIDTH],
+    front: [u8; FRAME_WIDTH],
+}
+
+impl Default for SpriteLineBuffer {
+    fn default() -> Self {
+        Self {
+            key: None,
+            mask: 0,
+            empty: true,
+            any: [0; FRAME_WIDTH],
+            front: [0; FRAME_WIDTH],
+        }
+    }
+}
+
+/// `PLANE_BYTES[p]` spreads pattern-plane byte `p` over a `u64`: byte `i`
+/// holds bit `7 - i` of `p` (tile pixel `i`, left to right) in bit 0. OR-ing
+/// the low plane with the high plane shifted left by one gives all eight
+/// 2-bit colour indices of a tile row at once.
+const PLANE_BYTES: [u64; 256] = build_plane_bytes();
+
+const fn build_plane_bytes() -> [u64; 256] {
+    let mut table = [0_u64; 256];
+    let mut value = 0;
+    while value < 256 {
+        let mut pixel = 0;
+        while pixel < 8 {
+            if (value >> (7 - pixel)) & 1 != 0 {
+                table[value] |= 1 << (pixel * 8);
+            }
+            pixel += 1;
+        }
+        value += 1;
+    }
+    table
+}
+
+/// Opaque flag in [`BgLineBuffer::pixels`]; palette values use bits 0-5.
+const BG_LINE_OPAQUE: u8 = 0x80;
+
+/// One scanline of background output: for each x, the palette value of the
+/// background pixel with [`BG_LINE_OPAQUE`] set, or 0 when transparent.
+/// Valid for scanline `y` from pixel `from_x` on; every render-state change
+/// clears `y`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BgLineBuffer {
+    y: Option<usize>,
+    from_x: usize,
+    pixels: [u8; FRAME_WIDTH],
+}
+
+impl Default for BgLineBuffer {
+    fn default() -> Self {
+        Self {
+            y: None,
+            from_x: 0,
+            pixels: [0; FRAME_WIDTH],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +556,8 @@ impl Ppu {
             bg_tile_cache: BgTileCache::default(),
             sprite_scanline_cache: SpriteScanlineCache::default(),
             sprite_slot_cache: SpriteSlotCache::default(),
+            sprite_line: SpriteLineBuffer::default(),
+            bg_line: BgLineBuffer::default(),
             record_chr_fetches: false,
             chr_fetch_buf: [0; CHR_FETCH_BUF_LEN],
             chr_fetch_len: 0,
@@ -563,6 +661,13 @@ impl Ppu {
         }
     }
 
+    /// Whether pattern-fetch recording (MMC2/MMC4 CHR latch) is on. While it
+    /// is, the core steps the PPU one dot at a time.
+    #[must_use]
+    pub const fn records_chr_fetches(&self) -> bool {
+        self.record_chr_fetches
+    }
+
     /// Whether the most recent `step_dot` recorded any pattern fetches. Lets
     /// the per-dot mapper pump skip draining for the common no-latch case.
     #[must_use]
@@ -638,6 +743,8 @@ impl Ppu {
         self.bg_tile_cache = BgTileCache::default();
         self.sprite_scanline_cache = SpriteScanlineCache::default();
         self.sprite_slot_cache = SpriteSlotCache::default();
+        self.sprite_line.key = None;
+        self.bg_line.y = None;
     }
 
     /// Restores full PPU state from snapshot.
@@ -692,6 +799,8 @@ impl Ppu {
         self.bg_tile_cache = BgTileCache::default();
         self.sprite_scanline_cache = SpriteScanlineCache::default();
         self.sprite_slot_cache = SpriteSlotCache::default();
+        self.sprite_line.key = None;
+        self.bg_line.y = None;
         // record_chr_fetches is re-established by the core after load_state;
         // just clear any stale pending fetches.
         self.chr_fetch_len = 0;
@@ -782,7 +891,7 @@ impl Ppu {
                 self.update_sprite_zero_hit(x, y);
             }
             self.apply_due_live_updates();
-            self.write_pixel(x, y);
+            self.render_span_pixels(y, x, x + 1);
             if dot == FRAME_WIDTH as u16
                 && self.rendering_enabled()
                 && self.live_bg_tracks_vram_addr
@@ -792,6 +901,136 @@ impl Ppu {
         } else {
             self.step_non_pixel_dot(scanline, dot);
         }
+    }
+
+    /// Advances the PPU by `dots` dots. Observably identical to calling
+    /// [`Self::step_dot`] `dots` times, but runs of dots that share one kind
+    /// of work are handled together:
+    ///
+    /// - **Pixel spans** (visible scanline, dots 1-255): rendered by
+    ///   [`Self::render_span_pixels`] from per-scanline background and sprite
+    ///   line buffers. Dot 256 also increments the vertical scroll, so it is
+    ///   stepped singly.
+    /// - **Sprite-fetch spans** (visible scanline, dots 258-340): each of the
+    ///   eight 8-dot fetch slots does the same idempotent fetch on every one
+    ///   of its dots, so it runs once per slot touched. Dot 257 (horizontal
+    ///   reload, overflow check, fetch reset) is stepped singly.
+    /// - **Idle spans** (post-render and vblank lines 240-260): no work at
+    ///   all, except the vblank edge at (241, 1), which is stepped singly.
+    ///
+    /// The step from dot 340 to the next line is always single, so the line
+    /// and frame wrap and the pre-render line keep their per-dot path. A span
+    /// is taken only when nothing inside it can change the render state: no
+    /// queued mid-frame CHR or scroll updates (they mature at a dot inside the
+    /// span) and no MMC2/MMC4 pattern-fetch recording (the mapper latch must
+    /// see fetches dot by dot). CPU writes cannot land inside a span: callers
+    /// only batch dots between CPU bus events. The span split is modelled in
+    /// `nes-proof/src/ppu_span_batch.rs`.
+    pub fn step_dots(&mut self, mut dots: u32) {
+        while dots > 0 {
+            let kind = self.span_kind();
+            let run = match kind {
+                SpanKind::Single => {
+                    self.step_dot();
+                    dots -= 1;
+                    continue;
+                }
+                SpanKind::Pixels => u32::from(LAST_SPAN_PIXEL_DOT - self.dot).min(dots),
+                SpanKind::SpriteFetch | SpanKind::Idle => {
+                    u32::from(LAST_SPAN_LINE_DOT - self.dot).min(dots)
+                }
+            };
+            // Every span kind guarantees `self.dot` is below its end dot, so
+            // `run >= 1` and `self.dot + run` stays on the current scanline.
+            let first = self.dot + 1;
+            let last = self.dot + run as u16;
+            match kind {
+                SpanKind::Pixels => self.run_pixel_span(first, last),
+                SpanKind::SpriteFetch => self.run_sprite_fetch_span(first, last),
+                SpanKind::Idle | SpanKind::Single => {}
+            }
+            self.dot = last;
+            dots -= run;
+        }
+    }
+
+    /// Which kind of span starts at the next dot (see [`Self::step_dots`]).
+    #[inline]
+    fn span_kind(&self) -> SpanKind {
+        if self.record_chr_fetches
+            || !self.pending_live_chr_updates.is_empty()
+            || !self.pending_live_bg_updates.is_empty()
+        {
+            return SpanKind::Single;
+        }
+        let scanline = self.scanline;
+        let dot = self.dot;
+        if scanline < FRAME_HEIGHT as u16 {
+            if dot < LAST_SPAN_PIXEL_DOT {
+                SpanKind::Pixels
+            } else if (257..LAST_SPAN_LINE_DOT).contains(&dot) {
+                SpanKind::SpriteFetch
+            } else {
+                SpanKind::Single
+            }
+        } else if scanline < PRE_RENDER_SCANLINE
+            && dot < LAST_SPAN_LINE_DOT
+            && !(scanline == VBLANK_SCANLINE && dot < VBLANK_EDGE_DOT)
+        {
+            SpanKind::Idle
+        } else {
+            SpanKind::Single
+        }
+    }
+
+    /// Pixel dots `first..=last` (1-255) of the current visible scanline:
+    /// sprite-0 hit checks, then the pixels, exactly as `step_dot` does per
+    /// dot (the hit check never depends on the pixels written).
+    fn run_pixel_span(&mut self, first: u16, last: u16) {
+        let x0 = usize::from(first - 1);
+        let x1 = usize::from(last);
+        let y = usize::from(self.scanline);
+        if self.status & STATUS_SPRITE_ZERO_HIT == 0 {
+            for x in self.sprite_zero_columns(y, x0, x1) {
+                self.update_sprite_zero_hit(x, y);
+                if self.status & STATUS_SPRITE_ZERO_HIT != 0 {
+                    break;
+                }
+            }
+        }
+        self.render_span_pixels(y, x0, x1);
+    }
+
+    /// Dots `first..=last` (258-340) of the current visible scanline. Only
+    /// the sprite fetch (dots 257-320) does anything here, and within one
+    /// 8-dot slot every dot fetches the same pattern into the same slot, so
+    /// one fetch per slot touched leaves the same state as one per dot.
+    fn run_sprite_fetch_span(&mut self, first: u16, last: u16) {
+        let fetch_last = last.min(*SPRITE_FETCH_DOTS.end());
+        let mut dot = first;
+        while dot <= fetch_last {
+            self.dot = dot;
+            self.prefetch_sprite_pattern_slot();
+            // Next slot boundary: dots 257, 265, ..., 313 start slots.
+            dot = (dot - 257) / 8 * 8 + 257 + 8;
+        }
+    }
+
+    /// The columns of `x0..x1` that sprite 0 covers on scanline `y`. Outside
+    /// them `update_sprite_zero_hit` can only return early (sprite 0 is not
+    /// opaque there), so the span loop skips them.
+    fn sprite_zero_columns(&self, y: usize, x0: usize, x1: usize) -> core::ops::Range<usize> {
+        let sprite_y = usize::from(self.oam[0]) + 1;
+        let sprite_height = if self.ctrl & CTRL_SPRITE_SIZE_8X16 != 0 {
+            16
+        } else {
+            8
+        };
+        if y < sprite_y || y >= sprite_y + sprite_height {
+            return x0..x0;
+        }
+        let sprite_x = usize::from(self.oam[3]);
+        x0.max(sprite_x)..x1.min(sprite_x + 8)
     }
 
     /// Odd-frame skip: with rendering on, the pre-render line is one dot
@@ -1127,6 +1366,8 @@ impl Ppu {
         self.bg_tile_cache = BgTileCache::default();
         self.sprite_scanline_cache = SpriteScanlineCache::default();
         self.sprite_slot_cache = SpriteSlotCache::default();
+        self.sprite_line.key = None;
+        self.bg_line.y = None;
     }
 
     fn sync_live_bg_state(&mut self) {
@@ -1427,7 +1668,9 @@ impl Ppu {
         None
     }
 
-    /// Cached counterpart of [`Self::render_pixel`], returning a palette index.
+    /// Cached counterpart of [`Self::render_pixel`], returning a palette
+    /// index. Test-only reference for [`Self::render_span_pixels`].
+    #[cfg(test)]
     fn render_pixel_cached(&mut self, x: usize, y: usize) -> u8 {
         let universal = self.read_palette(0x3F00);
         let (bg_palette_color, bg_opaque) = self.background_palette_index_cached(x, y);
@@ -1444,24 +1687,226 @@ impl Ppu {
         palette_index & 0x3F
     }
 
-    fn background_palette_index_cached(&mut self, x: usize, y: usize) -> (u8, bool) {
-        if self.mask & MASK_SHOW_BG == 0 {
-            return (self.read_palette(0x3F00), false);
+    /// Renders pixels `x0..x1` of visible scanline `y` into the framebuffer
+    /// with the current live render state. Equivalent, pixel for pixel, to
+    /// [`Self::render_pixel_cached`] for each `x` (checked by the
+    /// `span_render_matches_per_pixel_reference` test), but the background
+    /// comes from a per-scanline line buffer filled a tile at a time and
+    /// sprites from a per-scanline sprite line, instead of resolving both for
+    /// every pixel.
+    ///
+    /// Callers guarantee `x0 <= x1 <= FRAME_WIDTH` and `y < FRAME_HEIGHT`, and
+    /// that no render state changes between the pixels of the span.
+    fn render_span_pixels(&mut self, y: usize, x0: usize, x1: usize) {
+        let universal = self.read_palette(0x3F00);
+        let sprites = self.prepare_sprite_line(y, x0, x1);
+        if self.record_chr_fetches {
+            // MMC2/MMC4 latch: background fetches must be reported on the dot
+            // that first touches each tile, so resolve tiles as pixels go.
+            self.render_span_pixels_by_tile(y, x0, x1, universal, sprites);
+            return;
         }
-        if x < 8 && self.mask & MASK_SHOW_BG_LEFT == 0 {
-            return (self.read_palette(0x3F00), false);
+        self.prepare_bg_line(y, x0);
+        let row = y * FRAME_WIDTH;
+        for x in x0..x1 {
+            let bg = self.bg_line.pixels[x];
+            let bg_opaque = bg & BG_LINE_OPAQUE != 0;
+            let sprite = if !sprites {
+                0
+            } else if bg_opaque {
+                self.sprite_line.front[x]
+            } else {
+                self.sprite_line.any[x]
+            };
+            let palette_index = if sprite != 0 {
+                sprite
+            } else if bg_opaque {
+                bg
+            } else {
+                universal
+            };
+            self.framebuffer[row + x] = palette_index & 0x3F;
         }
+    }
 
-        // Fast path: same tile row segment as the previous pixel, and no
-        // render-state change since (any change clears `key`).
+    /// Makes sure [`Self::bg_line`] holds the background of scanline `y`
+    /// from pixel `x0` on, under the current render state. Any render-state
+    /// change invalidates the buffer, so a scanline is normally filled once.
+    fn prepare_bg_line(&mut self, y: usize, x0: usize) {
+        if self.bg_line.y == Some(y) && self.bg_line.from_x <= x0 {
+            return;
+        }
+        self.bg_line.y = Some(y);
+        self.bg_line.from_x = x0;
+
+        let show_bg = self.mask & MASK_SHOW_BG != 0;
+        let clip_left = self.mask & MASK_SHOW_BG_LEFT == 0;
+        // Line-buffer value for each colour (0-3) of each background palette:
+        // 0 for transparent colour 0, else the palette entry | opaque flag.
+        let mut palettes = [[0_u8; 4]; 4];
+        if show_bg {
+            for (palette, entry) in (0_u16..).zip(palettes.iter_mut()) {
+                let base = 0x3F00 + palette * 4;
+                for (color, slot) in (1_u16..).zip(entry.iter_mut().skip(1)) {
+                    *slot = self.read_palette(base + color) | BG_LINE_OPAQUE;
+                }
+            }
+        }
+        let mut x = x0;
+        while x < FRAME_WIDTH {
+            if !show_bg || (x < 8 && clip_left) {
+                let end = if show_bg { 8 } else { FRAME_WIDTH };
+                self.bg_line.pixels[x..end].fill(0);
+                x = end;
+                continue;
+            }
+            let (key, fine) = self.bg_tile_key(x, y);
+            let (plane0, plane1, palette) = self.fetch_bg_tile_planes(key);
+            let lut = palettes[usize::from(palette)];
+            // Byte i of `indices` is the 2-bit colour of tile pixel i (0 = left).
+            let indices =
+                PLANE_BYTES[usize::from(plane0)] | (PLANE_BYTES[usize::from(plane1)] << 1);
+            let fine = usize::from(fine);
+            let end = FRAME_WIDTH.min(x + 8 - fine);
+            for (px, column) in (x..end).zip(fine..) {
+                let color = (indices >> (column * 8)) as u8;
+                self.bg_line.pixels[px] = lut[usize::from(color)];
+            }
+            x = end;
+        }
+    }
+
+    /// Span renderer for the MMC2/MMC4 CHR-latch case: resolves the
+    /// background through the tile cache pixel by pixel, so each tile's
+    /// pattern fetch is recorded on the dot that first uses it.
+    fn render_span_pixels_by_tile(
+        &mut self,
+        y: usize,
+        x0: usize,
+        x1: usize,
+        universal: u8,
+        sprites: bool,
+    ) {
+        let show_bg = self.mask & MASK_SHOW_BG != 0;
+        let clip_bg_left = self.mask & MASK_SHOW_BG_LEFT == 0;
+        let row = y * FRAME_WIDTH;
+        for x in x0..x1 {
+            let (bg_color, bg_opaque) = if !show_bg || (x < 8 && clip_bg_left) {
+                (universal, false)
+            } else {
+                let fine = self.load_bg_tile(x, y);
+                let bit = 7 - fine;
+                let color = (((self.bg_tile_cache.plane1 >> bit) & 1) << 1)
+                    | ((self.bg_tile_cache.plane0 >> bit) & 1);
+                (
+                    self.bg_tile_cache.palette_colors[usize::from(color)],
+                    color != 0,
+                )
+            };
+            let sprite = if !sprites {
+                0
+            } else if bg_opaque {
+                self.sprite_line.front[x]
+            } else {
+                self.sprite_line.any[x]
+            };
+            let palette_index = if sprite != 0 {
+                sprite
+            } else if bg_opaque {
+                bg_color
+            } else {
+                universal
+            };
+            self.framebuffer[row + x] = palette_index & 0x3F;
+        }
+    }
+
+    /// Makes sure [`Self::sprite_line`] describes scanline `y` under the
+    /// current render state, and returns whether any sprite pixel can show
+    /// in `x0..x1`. Sprites hidden by `PPUMASK` never touch the caches, as
+    /// in [`Self::sprite_palette_index_cached`].
+    fn prepare_sprite_line(&mut self, y: usize, x0: usize, x1: usize) -> bool {
+        if self.mask & MASK_SHOW_SPRITES == 0 {
+            return false;
+        }
+        // With left-edge clipping, a span entirely inside x < 8 shows no sprite.
+        if self.mask & MASK_SHOW_SPRITE_LEFT == 0 && x1 <= 8 {
+            return false;
+        }
+        if x0 >= x1 {
+            return false;
+        }
+        self.ensure_sprite_scanline_cache(y);
+        let key = self.sprite_scanline_cache.key;
+        if self.sprite_line.key != key || self.sprite_line.mask != self.mask {
+            self.build_sprite_line();
+            self.sprite_line.key = key;
+            self.sprite_line.mask = self.mask;
+        }
+        !self.sprite_line.empty
+    }
+
+    /// Flattens the per-scanline sprite cache into two lookups per x: the
+    /// first opaque sprite pixel in OAM order (`any`, shown over a
+    /// transparent background) and the first opaque front-priority one
+    /// (`front`, shown over an opaque background). This keeps the existing
+    /// per-pixel priority rule exactly, including its quirk that a behind-BG
+    /// sprite does not mask a later front sprite.
+    fn build_sprite_line(&mut self) {
+        let clip_left = self.mask & MASK_SHOW_SPRITE_LEFT == 0;
+        let line = &mut self.sprite_line;
+        line.any.fill(0);
+        line.front.fill(0);
+        line.empty = true;
+        for sprite in &self.sprite_scanline_cache.entries[..self.sprite_scanline_cache.len] {
+            let sprite_x = usize::from(sprite.x);
+            for (offset, &color) in sprite.colors.iter().enumerate() {
+                let x = sprite_x + offset;
+                if x >= FRAME_WIDTH {
+                    break;
+                }
+                if color == 0 || (clip_left && x < 8) {
+                    continue;
+                }
+                line.empty = false;
+                if line.any[x] == 0 {
+                    line.any[x] = color;
+                }
+                if !sprite.behind_bg && line.front[x] == 0 {
+                    line.front[x] = color;
+                }
+            }
+        }
+    }
+
+    /// Points the background tile cache at the tile row under pixel
+    /// (`x`, `y`) and returns `x`'s column within that tile (0 = leftmost).
+    fn load_bg_tile(&mut self, x: usize, y: usize) -> u8 {
+        // Fast path: same tile row segment as before, and no render-state
+        // change since (any change clears `key`).
         if self.bg_tile_cache.key.is_some()
             && self.bg_tile_cache.span_y == y
             && (self.bg_tile_cache.span_x_start..self.bg_tile_cache.span_x_end).contains(&x)
         {
-            let bit = 7 - ((x + usize::from(self.live_scroll_x)) % 8) as u8;
-            return self.bg_tile_cache_pixel(bit);
+            return ((x + usize::from(self.live_scroll_x)) % 8) as u8;
         }
 
+        let (key, fine) = self.bg_tile_key(x, y);
+        if self.bg_tile_cache.key != Some(key) {
+            self.populate_bg_tile_cache(key);
+        }
+        self.bg_tile_cache.span_y = y;
+        // The first tile on a row can start left of the screen when scrolled.
+        let fine = usize::from(fine);
+        self.bg_tile_cache.span_x_start = x.saturating_sub(fine);
+        self.bg_tile_cache.span_x_end = x + (8 - fine);
+
+        fine as u8
+    }
+
+    /// Address key of the background tile row under pixel (`x`, `y`) with
+    /// the live scroll state, and `x`'s column within that tile.
+    fn bg_tile_key(&self, x: usize, y: usize) -> (BgTileCacheKey, u8) {
         let base_nt = (self.live_ctrl & 0x03) as usize;
         let base_nt_x = base_nt & 1;
         let base_nt_y = (base_nt >> 1) & 1;
@@ -1494,20 +1939,50 @@ impl Ppu {
             attr_addr,
             attr_shift,
         };
+        (key, (local_x % 8) as u8)
+    }
 
-        if self.bg_tile_cache.key != Some(key) {
-            self.populate_bg_tile_cache(key);
+    /// Pattern planes and attribute palette (0-3) of a background tile row.
+    #[inline]
+    fn fetch_bg_tile_planes(&self, key: BgTileCacheKey) -> (u8, u8, u8) {
+        let tile_index = self.read_ppu_data(key.nametable_addr);
+        let pattern_addr = key.pattern_base + (u16::from(tile_index) * 16) + u16::from(key.fine_y);
+        let src = self.live_bg_chr();
+        let plane0 = src[pattern_addr as usize];
+        let plane1 = src[(pattern_addr + 8) as usize];
+        let attr = self.read_ppu_data(key.attr_addr);
+        let palette = (attr >> key.attr_shift) & 0x03;
+        (plane0, plane1, palette)
+    }
+
+    /// Pattern planes and the four palette colours of a background tile row.
+    fn fetch_bg_tile(&self, key: BgTileCacheKey) -> (u8, u8, [u8; 4]) {
+        let (plane0, plane1, palette) = self.fetch_bg_tile_planes(key);
+        let palette_base = 0x3F00 + (u16::from(palette) * 4);
+        let colors = [
+            self.read_palette(0x3F00),
+            self.read_palette(palette_base + 1),
+            self.read_palette(palette_base + 2),
+            self.read_palette(palette_base + 3),
+        ];
+        (plane0, plane1, colors)
+    }
+
+    #[cfg(test)]
+    fn background_palette_index_cached(&mut self, x: usize, y: usize) -> (u8, bool) {
+        if self.mask & MASK_SHOW_BG == 0 {
+            return (self.read_palette(0x3F00), false);
         }
-        self.bg_tile_cache.span_y = y;
-        // The first tile on a row can start left of the screen when scrolled.
-        self.bg_tile_cache.span_x_start = x.saturating_sub(local_x % 8);
-        self.bg_tile_cache.span_x_end = x + (8 - local_x % 8);
-
-        self.bg_tile_cache_pixel(7 - (local_x % 8) as u8)
+        if x < 8 && self.mask & MASK_SHOW_BG_LEFT == 0 {
+            return (self.read_palette(0x3F00), false);
+        }
+        let fine = self.load_bg_tile(x, y);
+        self.bg_tile_cache_pixel(7 - fine)
     }
 
     /// Colour of pixel `bit` (7 = leftmost) of the cached tile row, and
     /// whether it is opaque.
+    #[cfg(test)]
     #[inline]
     fn bg_tile_cache_pixel(&self, bit: u8) -> (u8, bool) {
         let low = (self.bg_tile_cache.plane0 >> bit) & 1;
@@ -1521,32 +1996,21 @@ impl Ppu {
     }
 
     fn populate_bg_tile_cache(&mut self, key: BgTileCacheKey) {
-        let tile_index = self.read_ppu_data(key.nametable_addr);
-        let pattern_addr = key.pattern_base + (u16::from(tile_index) * 16) + u16::from(key.fine_y);
         // Report both plane fetches to the mapper's CHR tile latch (MMC2/MMC4).
         // The high-plane address (`+8`) is what matches the `$_FD8`/`$_FE8`
         // trigger; recording both mirrors the real per-tile bus reads.
+        let tile_index = self.read_ppu_data(key.nametable_addr);
+        let pattern_addr = key.pattern_base + (u16::from(tile_index) * 16) + u16::from(key.fine_y);
         self.record_chr_fetch(pattern_addr);
         self.record_chr_fetch(pattern_addr + 8);
-        let (plane0, plane1) = {
-            let src = self.live_bg_chr();
-            (src[pattern_addr as usize], src[(pattern_addr + 8) as usize])
-        };
-        let attr = self.read_ppu_data(key.attr_addr);
-        let palette = (attr >> key.attr_shift) & 0x03;
-        let palette_base = 0x3F00 + (u16::from(palette) * 4);
-
+        let (plane0, plane1, palette_colors) = self.fetch_bg_tile(key);
         self.bg_tile_cache.key = Some(key);
         self.bg_tile_cache.plane0 = plane0;
         self.bg_tile_cache.plane1 = plane1;
-        self.bg_tile_cache.palette_colors = [
-            self.read_palette(0x3F00),
-            self.read_palette(palette_base + 1),
-            self.read_palette(palette_base + 2),
-            self.read_palette(palette_base + 3),
-        ];
+        self.bg_tile_cache.palette_colors = palette_colors;
     }
 
+    #[cfg(test)]
     fn sprite_palette_index_cached(&mut self, x: usize, y: usize, bg_opaque: bool) -> Option<u8> {
         if self.mask & MASK_SHOW_SPRITES == 0 {
             return None;
@@ -1874,9 +2338,9 @@ impl Ppu {
 
     /// Renders visible pixel (`x`, `y`) into the framebuffer. The caller has
     /// already checked that the current dot is a visible pixel.
-    #[inline]
+    #[cfg(test)]
     fn write_pixel(&mut self, x: usize, y: usize) {
-        self.framebuffer[y * FRAME_WIDTH + x] = self.render_pixel_cached(x, y);
+        self.render_span_pixels(y, x, x + 1);
     }
 
     fn reload_horizontal_scroll_from_temp(&mut self) {
@@ -2133,6 +2597,7 @@ mod tests {
     };
     use crate::constants::{FRAME_RGBA_BYTES, FRAME_WIDTH};
     use crate::rom::NametableMirroring;
+    use alloc::{format, vec::Vec};
 
     /// The framebuffer stores palette indices and is expanded through this
     /// table on read, so the table *is* the rendered output. The entries above
@@ -2990,5 +3455,177 @@ mod tests {
         ppu.render_rgba(&mut frame);
         let idx = (y * FRAME_WIDTH + x) * 4;
         (frame[idx], frame[idx + 1], frame[idx + 2])
+    }
+
+    /// Deterministic xorshift stream for the batching equivalence tests.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A PPU with random pattern, nametable, palette and OAM contents, and
+    /// sprites clustered on screen so lines have overlapping sprites.
+    fn random_scene(rng: &mut TestRng) -> Ppu {
+        let mut ppu = Ppu::new();
+        let mut chr = [0_u8; CHR_BYTES];
+        for byte in &mut chr {
+            // Bias towards transparent pixels so priority rules matter.
+            *byte = rng.byte() & rng.byte();
+        }
+        ppu.set_chr_window(&chr, rng.below(2) == 0);
+        for addr in 0x2000..0x2800_u16 {
+            ppu.write_ppu_data(addr, rng.byte());
+        }
+        for addr in 0x3F00..0x3F20_u16 {
+            // Palette value 0 is a real colour; keep some to hit that quirk.
+            let value = if rng.below(6) == 0 { 0 } else { rng.byte() };
+            ppu.write_ppu_data(addr, value);
+        }
+        for sprite in 0..64 {
+            ppu.oam[sprite * 4] = rng.below(240) as u8;
+            ppu.oam[sprite * 4 + 1] = rng.byte();
+            ppu.oam[sprite * 4 + 2] = rng.byte();
+            ppu.oam[sprite * 4 + 3] = rng.byte();
+        }
+        ppu.write_register(0x2000, rng.byte() & 0x7F);
+        ppu.write_register(0x2005, rng.byte());
+        ppu.write_register(0x2005, rng.byte());
+        // Mostly rendering on, with random left-column clipping.
+        let mask = if rng.below(8) == 0 {
+            rng.byte()
+        } else {
+            0x18 | (rng.byte() & 0x06)
+        };
+        ppu.write_register(0x2001, mask);
+        ppu
+    }
+
+    /// A CPU-side event between bursts: register writes and reads, OAM
+    /// DMA and mid-frame CHR bank switches, so batches start in every state.
+    fn random_cpu_event(rng: &mut TestRng, ppu: &mut Ppu, chr: &[u8; CHR_BYTES]) {
+        match rng.below(10) {
+            0 => ppu.write_register(0x2000, rng.byte()),
+            1 => ppu.write_register(0x2001, 0x18 | (rng.byte() & 0x06)),
+            2 | 3 => ppu.write_register(0x2005, rng.byte()),
+            4 => ppu.write_register(0x2006, rng.byte()),
+            5 => ppu.write_register(0x2007, rng.byte()),
+            6 => ppu.write_register(0x2004, rng.byte()),
+            7 => ppu.on_status_read(),
+            8 => ppu.set_chr_window(chr, false),
+            _ => {}
+        }
+    }
+
+    fn assert_same_output(single: &Ppu, batched: &Ppu, context: &str) {
+        assert_eq!(single.snapshot(), batched.snapshot(), "{context}: state");
+        assert!(
+            single.framebuffer == batched.framebuffer,
+            "{context}: framebuffer"
+        );
+    }
+
+    /// `step_dots(n)` leaves exactly the state and pixels of `n` calls to
+    /// `step_dot`, for random scenes, random burst lengths and random CPU
+    /// events between bursts (writes that queue mid-frame updates, so the
+    /// per-dot fallback and every span kind are exercised).
+    #[test]
+    fn batched_dots_match_single_dots() {
+        for seed in 1..=12_u64 {
+            let mut rng = TestRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut single = random_scene(&mut rng);
+            let record = seed % 4 == 0;
+            single.set_chr_fetch_recording(record);
+            let mut other_chr = [0_u8; CHR_BYTES];
+            for byte in &mut other_chr {
+                *byte = rng.byte();
+            }
+            let mut batched = single.clone();
+            let mut dots_run = 0_u64;
+            // A little over two frames, so the odd-frame skip and both
+            // vblank edges are crossed by batches.
+            while dots_run < 190_000 {
+                let burst = 1 + rng.below(48) as u32;
+                for _ in 0..burst {
+                    single.step_dot();
+                    if record {
+                        single.chr_fetch_len = 0;
+                    }
+                }
+                if record {
+                    // With recording on, the core never batches; step_dots
+                    // must still be exact by falling back to single dots.
+                    for _ in 0..burst {
+                        batched.step_dots(1);
+                        batched.chr_fetch_len = 0;
+                    }
+                } else {
+                    batched.step_dots(burst);
+                }
+                dots_run += u64::from(burst);
+                assert_same_output(&single, &batched, &format!("seed {seed} dot {dots_run}"));
+                if rng.below(3) == 0 {
+                    let mut event_rng = TestRng(rng.next() | 1);
+                    let mut event_rng_copy = TestRng(event_rng.0);
+                    random_cpu_event(&mut event_rng, &mut single, &other_chr);
+                    random_cpu_event(&mut event_rng_copy, &mut batched, &other_chr);
+                }
+            }
+        }
+    }
+
+    /// The span renderer gives the same pixels as the per-pixel cached path
+    /// it replaced (`render_pixel_cached`), for any split of a scanline into
+    /// spans, across scroll, mask, sprite size and palette combinations.
+    #[test]
+    fn span_render_matches_per_pixel_reference() {
+        for seed in 1..=40_u64 {
+            let mut rng = TestRng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            let mut ppu = random_scene(&mut rng);
+            if seed % 3 == 0 {
+                // Sprites in the top-left corner, to cover the left clip.
+                for sprite in 0..8 {
+                    ppu.oam[sprite * 4] = 10;
+                    ppu.oam[sprite * 4 + 3] = (sprite * 2) as u8;
+                }
+                ppu.mark_render_state_dirty();
+            }
+            let mut other_chr = [0_u8; CHR_BYTES];
+            for byte in &mut other_chr {
+                *byte = rng.byte() & rng.byte();
+            }
+            for _ in 0..12 {
+                // Few distinct lines, so cached line buffers get reused, and
+                // render-state changes in between that must invalidate them.
+                let y = [0, 7, 100, 239][rng.below(4) as usize];
+                random_cpu_event(&mut rng, &mut ppu, &other_chr);
+                let mut reference = ppu.clone();
+                let expected: Vec<u8> = (0..FRAME_WIDTH)
+                    .map(|x| reference.render_pixel_cached(x, y))
+                    .collect();
+
+                let mut x = 0;
+                while x < FRAME_WIDTH {
+                    let end = (x + 1 + rng.below(40) as usize).min(FRAME_WIDTH);
+                    ppu.render_span_pixels(y, x, end);
+                    x = end;
+                }
+                let row = &ppu.framebuffer[y * FRAME_WIDTH..(y + 1) * FRAME_WIDTH];
+                assert_eq!(row, expected.as_slice(), "seed {seed} y {y}");
+            }
+        }
     }
 }

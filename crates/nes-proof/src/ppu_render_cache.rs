@@ -10,7 +10,8 @@
 //!    cache builder; both are proved against the spec `slots`, so a cache
 //!    lookup `slots[slot]` equals the old answer.
 //!
-//! 2. Background tile span (`Ppu::background_palette_index_cached`). After a
+//! 2. Background tile span (`Ppu::load_bg_tile`; the scanline fill in
+//!    `Ppu::prepare_bg_line` steps tile by tile the same way). After a
 //!    full lookup at pixel `x0`, pixels in `[x0 - o, x0 + 8 - o)` with
 //!    `o = (x0 + scroll_x) % 8` reuse the cached tile. `lemma_span_same_tile`
 //!    proves every such pixel lands in the same 8-pixel tile column (so the

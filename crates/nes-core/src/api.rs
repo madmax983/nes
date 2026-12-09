@@ -2021,8 +2021,20 @@ impl NesCore {
 
         let mut write_index = 0usize;
         let mut read_index = 0usize;
+        // Cycles not yet run. `advance_hardware_cycles(a)` then `(b)` equals
+        // `(a + b)`, so the hardware only has to catch up before a cycle
+        // that has a bus side effect; the cycles in between run as one burst.
+        let mut pending_cycles = 0_u64;
 
         for cycle in 1..=cpu_cycles {
+            let read_due =
+                read_index < mmio_reads.len() && mmio_reads[read_index].bus_cycle == cycle;
+            let write_due = write_index < writes.len() && writes[write_index].bus_cycle == cycle;
+            if read_due || write_due {
+                self.advance_hardware_cycles(pending_cycles);
+                pending_cycles = 0;
+            }
+
             while read_index < mmio_reads.len() && mmio_reads[read_index].bus_cycle == cycle {
                 self.apply_cpu_read_side_effect(mmio_reads[read_index].addr);
                 read_index += 1;
@@ -2034,8 +2046,9 @@ impl NesCore {
                 write_index += 1;
             }
 
-            self.advance_hardware_cycles(1);
+            pending_cycles += 1;
         }
+        self.advance_hardware_cycles(pending_cycles);
 
         while read_index < mmio_reads.len() {
             self.apply_cpu_read_side_effect(mmio_reads[read_index].addr);
@@ -2267,19 +2280,41 @@ impl NesCore {
         // and MMC5 do); every other mapper skips two enum dispatches per dot.
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
 
+        if dot_hooks || self.ppu.records_chr_fetches() {
+            // Mappers that observe the PPU dot by dot (scanline IRQ counters,
+            // MMC5 sprite latch, MMC2/MMC4 CHR latch) interleave with every dot.
+            for _ in 0..cycles {
+                let dmc_request = self.apu.step_cpu_cycle(self.paused);
+                for _ in 0..3 {
+                    self.ppu.step_dot();
+                    if dot_hooks {
+                        self.run_mapper_dot_hooks();
+                    }
+                    self.pump_mapper_chr_fetches();
+                }
+                if let Some(request) = dmc_request {
+                    self.apply_dmc_dma_request(request);
+                }
+            }
+            return;
+        }
+
+        // No mapper watches the PPU, and the APU never reads PPU state (nor
+        // the PPU APU state), so the burst's dots can run in one batch after
+        // the APU cycles. The batch is flushed before a DMC DMA, which reads
+        // the CPU bus and stalls with its own per-dot PPU steps, so the PPU
+        // is exactly where the per-cycle loop would have it at that point.
+        let mut dots = 0_u32;
         for _ in 0..cycles {
             let dmc_request = self.apu.step_cpu_cycle(self.paused);
-            for _ in 0..3 {
-                self.ppu.step_dot();
-                if dot_hooks {
-                    self.run_mapper_dot_hooks();
-                }
-                self.pump_mapper_chr_fetches();
-            }
+            dots += 3;
             if let Some(request) = dmc_request {
+                self.ppu.step_dots(dots);
+                dots = 0;
                 self.apply_dmc_dma_request(request);
             }
         }
+        self.ppu.step_dots(dots);
     }
 
     /// Drains the PPU's per-dot pattern-fetch log into the mapper's CHR tile
