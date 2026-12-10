@@ -99,6 +99,12 @@ fn sprite_stress_save_state_round_trip_is_unchanged() {
 /// pin the dot-hook mappers (MMC3 A12 counter, FME-7 cycle counter, MMC5
 /// scanline IRQ and 8x16 background CHR latch): an IRQ one dot early or
 /// late moves a scroll split or CHR bank switch and changes the hash.
+///
+/// Re-captured for the mapper test ROM fixes (ADR 0010): the CPU now polls
+/// IRQ on an instruction's next-to-last cycle, with `CLI`/`SEI`/`PLP`
+/// delaying their `I` change by one instruction (all three ROMs), and MMC3
+/// A12 now follows the CPU's `$2006`/`$2007` address outside rendering, so
+/// the ROM's `$3F00` palette upload clocks the counter (MMC3).
 fn mapper_irq_hash(mapper: IrqMapper) -> u64 {
     let rom = build_mapper_irq_stress_rom(mapper).expect("IRQ stress ROM should build");
     let mut core = NesCore::new();
@@ -123,7 +129,7 @@ fn mmc3_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_mmc3",
         mapper_irq_hash(IrqMapper::Mmc3),
-        0x5ee2_5d44_072a_ce22,
+        0x4455_4f35_31de_bbfc,
     );
 }
 
@@ -132,7 +138,7 @@ fn fme7_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_fme7",
         mapper_irq_hash(IrqMapper::Fme7),
-        0x4bda_d38b_9cac_3689,
+        0x5cb3_ecb0_64cc_2541,
     );
 }
 
@@ -141,6 +147,6 @@ fn mmc5_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_mmc5",
         mapper_irq_hash(IrqMapper::Mmc5),
-        0x356e_4730_222a_1233,
+        0xc8ac_9bba_8113_07fb,
     );
 }

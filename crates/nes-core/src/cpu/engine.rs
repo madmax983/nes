@@ -387,14 +387,28 @@ impl Cpu {
         if self.status.interrupt_disable() {
             return false;
         }
+        self.enter_irq();
+        true
+    }
 
+    /// Whether the interrupt-disable flag (`I`) is set.
+    #[must_use]
+    pub fn interrupt_disable(&self) -> bool {
+        self.status.interrupt_disable()
+    }
+
+    /// Runs the IRQ entry sequence without checking `I`.
+    ///
+    /// For callers that already polled the IRQ line against the `I` value the
+    /// 6502 samples (before a `CLI`/`SEI`/`PLP` changes it), so an IRQ polled
+    /// during `SEI` is still taken.
+    pub fn enter_irq(&mut self) {
         let pc = self.pc;
         self.push((pc >> 8) as u8);
         self.push(pc as u8);
         self.push(self.status.bits_for_stack_push());
         self.status.set_interrupt_disable(true);
         self.pc = self.read_u16(0xFFFE);
-        true
     }
 
     /// Executes one instruction and returns formatted trace text.

@@ -16,6 +16,9 @@
 //!    windows that tile dots 0-340; in a window whose pattern table is low
 //!    (or that reads no pattern table) A12 is low on every dot
 //!    (`lemma_mmc3_low_windows`, `lemma_mmc3_windows_tile_line`).
+//!    Off the fetch schedule (rendering off, or vblank) A12 is the CPU's last
+//!    `$2006`/`$2007` address; a high span is one high dot
+//!    (`lemma_mmc3_high_run`): only its first dot can be a rising edge.
 //! 3. **MMC5.** Only dot 0 moves the scanline counter, and a span holds dot 0
 //!    only as its first dot; every other dot re-latches the same two flags,
 //!    which is idempotent (`lemma_mmc5_nonzero_dot_idempotent`).
@@ -214,6 +217,46 @@ pub proof fn lemma_mmc3_low_windows(i: int, dot: int, bg_high: bool, sprite_high
     ensures
         !a12_high(dot, bg_high, sprite_high, sprite_8x16),
 {
+}
+
+/// One dot of the A12 edge filter (`Mmc3::observe_a12`) with the counter
+/// clock it may cause, for a dot that sees A12 high.
+pub struct Mmc3Edge {
+    pub run: Mmc3Run,
+    pub clocks: nat,
+}
+
+pub open spec fn high_dot(e: Mmc3Edge, filter: int) -> Mmc3Edge {
+    Mmc3Edge {
+        run: Mmc3Run { low_dots: 0, prev_a12: true },
+        clocks: if !e.run.prev_a12 && e.run.low_dots >= filter { e.clocks + 1 } else { e.clocks },
+    }
+}
+
+pub open spec fn high_dots(e: Mmc3Edge, n: nat, filter: int) -> Mmc3Edge
+    decreases n,
+{
+    if n == 0 { e } else { high_dot(high_dots(e, (n - 1) as nat, filter), filter) }
+}
+
+/// Outside rendering fetches the bus holds the CPU's last `$2006`/`$2007`
+/// address, so a span with that A12 high is `n` high dots: only the first
+/// can clock (a rising edge), so the span runs one `observe_a12(true)`.
+pub proof fn lemma_mmc3_high_run(e: Mmc3Edge, n: nat, filter: int)
+    requires
+        n >= 1,
+        filter >= 1,
+    ensures
+        high_dots(e, n, filter) == high_dot(e, filter),
+    decreases n,
+{
+    if n > 1 {
+        lemma_mmc3_high_run(e, (n - 1) as nat, filter);
+        // The previous dot left A12 high and the low run at 0: no edge.
+        assert(high_dots(e, n, filter) == high_dot(high_dot(e, filter), filter));
+    } else {
+        assert(high_dots(e, 0, filter) == e);
+    }
 }
 
 // ----------------------------------------------------------------- MMC5 --

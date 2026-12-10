@@ -25,6 +25,7 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
 
+pub mod holy_mapperel;
 mod homebrew;
 mod mapper_irq_stress;
 /// Provides hardcoded path resolution for testing ROMs.

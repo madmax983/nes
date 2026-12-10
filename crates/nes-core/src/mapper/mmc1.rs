@@ -1,13 +1,35 @@
 use alloc::{vec, vec::Vec};
 
 use super::Mapper;
+use crate::rom::NametableMirroring;
 use serde::{Deserialize, Serialize};
 
+const PRG_BANK_BYTES: usize = 16 * 1024;
+const CHR_BANK_4K: usize = 4 * 1024;
+const CHR_WINDOW_BYTES: usize = 8 * 1024;
+const PRG_RAM_BANK_BYTES: usize = 8 * 1024;
+const PRG_RAM_BASE: u16 = 0x6000;
+const PRG_RAM_END: u16 = 0x7FFF;
+/// PRG banks reachable without the SUROM/SXROM outer-bank line (256 KiB).
+const PRG_INNER_BANKS: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// Mapper 1 (MMC1) PRG banking subset used by the core.
+/// Mapper 1 (MMC1, SxROM boards).
 ///
-/// This implementation focuses on the 5-bit serial shift register protocol
-/// and PRG banking behavior needed for current compatibility targets.
+/// Implements the 5-bit serial port and all four registers: control
+/// (mirroring, PRG and CHR modes), two CHR bank registers (8 KiB or 2 x
+/// 4 KiB, CHR-ROM or CHR-RAM) and the PRG bank register with the MMC1B
+/// work-RAM disable bit. Board wiring of the CHR register's high bits is
+/// derived from the ROM's sizes, as on real SxROM boards:
+///
+/// * 512 KiB PRG (SUROM/SXROM): CHR bit 4 selects the 256 KiB PRG half.
+/// * 32 KiB work RAM (SXROM): CHR bits 2-3 select the 8 KiB RAM bank;
+///   16 KiB (SOROM): CHR bit 3.
+/// * CHR-RAM with at most 256 KiB PRG (SNROM): CHR bit 4 disables work RAM.
+///
+/// The high bits are taken from CHR bank register 0, which is what every
+/// SxROM game keeps them in (the hardware uses whichever register the PPU
+/// is reading through).
 pub struct Mmc1 {
     prg_bank_count: usize,
     _chr_bank_count: u8,
@@ -16,18 +38,36 @@ pub struct Mmc1 {
     shift_count: u8,
     selected_prg_bank: u8,
     prg_rom: Vec<u8>,
+    #[serde(default)]
+    chr_bank_0: u8,
+    #[serde(default)]
+    chr_bank_1: u8,
+    /// PRG bank register bit 4 (MMC1B+): work RAM disabled.
+    #[serde(default)]
+    prg_ram_disabled: bool,
+    /// CHR-ROM, or CHR-RAM when `chr_writable`.
+    #[serde(default)]
+    chr_data: Vec<u8>,
+    #[serde(default)]
+    chr_writable: bool,
+    /// Work RAM at `$6000-$7FFF` (empty when the board has none).
+    #[serde(default)]
+    prg_ram: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mmc1State {
     pub control: u8,
     pub shift_register: u8,
     pub shift_count: u8,
     pub selected_prg_bank: u8,
+    pub chr_bank_0: u8,
+    pub chr_bank_1: u8,
+    pub prg_ram_disabled: bool,
+    pub prg_ram: Vec<u8>,
 }
 
 impl Mmc1 {
-    const PRG_BANK_BYTES: usize = 16 * 1024;
     const SHIFT_RESET: u8 = 0x10;
     const CONTROL_RESET: u8 = 0x0C;
 
@@ -35,31 +75,61 @@ impl Mmc1 {
     #[must_use]
     pub fn new(prg_bank_count: u8, chr_bank_count: u8) -> Self {
         let effective_prg_banks = usize::from(prg_bank_count.max(1));
-        let prg_rom = vec![0_u8; effective_prg_banks * Self::PRG_BANK_BYTES];
-
-        Self {
-            prg_bank_count: effective_prg_banks,
-            _chr_bank_count: chr_bank_count.max(1),
-            control: Self::CONTROL_RESET,
-            shift_register: Self::SHIFT_RESET,
-            shift_count: 0,
-            selected_prg_bank: 0,
-            prg_rom,
-        }
+        let mut mapper = Self::from_prg_chr(
+            vec![0_u8; effective_prg_banks * PRG_BANK_BYTES],
+            Vec::new(),
+            CHR_WINDOW_BYTES,
+            PRG_RAM_BANK_BYTES,
+        );
+        mapper._chr_bank_count = chr_bank_count.max(1);
+        mapper
     }
 
-    /// Builds MMC1 from PRG ROM bytes and CHR bank metadata.
+    /// Builds MMC1 from PRG ROM bytes with 8 KiB CHR-RAM and 8 KiB work RAM.
     #[must_use]
     pub fn from_prg_rom(prg_rom: Vec<u8>, chr_bank_count: u8) -> Self {
+        let mut mapper =
+            Self::from_prg_chr(prg_rom, Vec::new(), CHR_WINDOW_BYTES, PRG_RAM_BANK_BYTES);
+        mapper._chr_bank_count = chr_bank_count.max(1);
+        mapper
+    }
+
+    /// Builds MMC1 from PRG and CHR ROM. Empty `chr_rom` means CHR-RAM of
+    /// `chr_ram_bytes` (at least 8 KiB); `prg_ram_bytes` of work RAM
+    /// (0, 8, 16 or 32 KiB) is mapped at `$6000`.
+    #[must_use]
+    pub fn from_prg_chr(
+        prg_rom: Vec<u8>,
+        chr_rom: Vec<u8>,
+        chr_ram_bytes: usize,
+        prg_ram_bytes: usize,
+    ) -> Self {
         let (prg_rom, prg_bank_count) = Self::normalize_prg_rom(prg_rom);
+        let (mut chr_data, chr_writable) = if chr_rom.is_empty() {
+            (vec![0_u8; chr_ram_bytes.max(CHR_WINDOW_BYTES)], true)
+        } else {
+            (chr_rom, false)
+        };
+        let chr_len = chr_data
+            .len()
+            .max(CHR_WINDOW_BYTES)
+            .next_multiple_of(CHR_BANK_4K);
+        chr_data.resize(chr_len, 0);
+        let prg_ram_len = prg_ram_bytes.next_multiple_of(PRG_RAM_BANK_BYTES);
         Self {
             prg_bank_count,
-            _chr_bank_count: chr_bank_count.max(1),
+            _chr_bank_count: 1,
             control: Self::CONTROL_RESET,
             shift_register: Self::SHIFT_RESET,
             shift_count: 0,
             selected_prg_bank: 0,
             prg_rom,
+            chr_bank_0: 0,
+            chr_bank_1: 0,
+            prg_ram_disabled: false,
+            chr_data,
+            chr_writable,
+            prg_ram: vec![0_u8; prg_ram_len],
         }
     }
 
@@ -82,6 +152,10 @@ impl Mmc1 {
             shift_register: self.shift_register,
             shift_count: self.shift_count,
             selected_prg_bank: self.selected_prg_bank,
+            chr_bank_0: self.chr_bank_0,
+            chr_bank_1: self.chr_bank_1,
+            prg_ram_disabled: self.prg_ram_disabled,
+            prg_ram: self.prg_ram.clone(),
         }
     }
 
@@ -90,6 +164,12 @@ impl Mmc1 {
         self.shift_register = state.shift_register;
         self.shift_count = state.shift_count;
         self.selected_prg_bank = state.selected_prg_bank;
+        self.chr_bank_0 = state.chr_bank_0;
+        self.chr_bank_1 = state.chr_bank_1;
+        self.prg_ram_disabled = state.prg_ram_disabled;
+        if state.prg_ram.len() == self.prg_ram.len() {
+            self.prg_ram = state.prg_ram;
+        }
     }
 
     /// Reads PRG through current MMC1 bank mode.
@@ -105,13 +185,13 @@ impl Mmc1 {
 
     fn normalize_prg_rom(mut prg_rom: Vec<u8>) -> (Vec<u8>, usize) {
         if prg_rom.is_empty() {
-            prg_rom.resize(Self::PRG_BANK_BYTES, 0);
+            prg_rom.resize(PRG_BANK_BYTES, 0);
         }
-        let remainder = prg_rom.len() % Self::PRG_BANK_BYTES;
+        let remainder = prg_rom.len() % PRG_BANK_BYTES;
         if remainder != 0 {
-            prg_rom.resize(prg_rom.len() + (Self::PRG_BANK_BYTES - remainder), 0);
+            prg_rom.resize(prg_rom.len() + (PRG_BANK_BYTES - remainder), 0);
         }
-        let prg_bank_count = (prg_rom.len() / Self::PRG_BANK_BYTES).max(1);
+        let prg_bank_count = (prg_rom.len() / PRG_BANK_BYTES).max(1);
         (prg_rom, prg_bank_count)
     }
 
@@ -123,13 +203,13 @@ impl Mmc1 {
     fn commit_shift_register(&mut self, addr: u16) {
         let value = self.shift_register & 0x1F;
         match addr {
-            0x8000..=0x9FFF => {
-                self.control = value;
-            }
-            0xE000..=0xFFFF => {
+            0x8000..=0x9FFF => self.control = value,
+            0xA000..=0xBFFF => self.chr_bank_0 = value,
+            0xC000..=0xDFFF => self.chr_bank_1 = value,
+            _ => {
                 self.selected_prg_bank = value & 0x0F;
+                self.prg_ram_disabled = value & 0x10 != 0;
             }
-            _ => {}
         }
         self.reset_shift();
     }
@@ -140,21 +220,23 @@ impl Mmc1 {
         self.shift_count = self.shift_count.saturating_add(1);
     }
 
-    fn bank_offset(&self, bank: usize) -> usize {
-        bank * Self::PRG_BANK_BYTES
+    /// Whether CHR bit 4 drives PRG A18 (512 KiB SUROM/SXROM boards).
+    fn has_outer_prg_bank(&self) -> bool {
+        self.prg_bank_count > PRG_INNER_BANKS
     }
 
     /// The 16 KiB bank mapped at `$8000` (`low`) or `$C000`.
     fn prg_bank_for(&self, low: bool) -> usize {
-        let bank_count = self.prg_bank_count.max(1);
+        let inner_count = self.prg_bank_count.min(PRG_INNER_BANKS);
+        let outer = if self.has_outer_prg_bank() {
+            usize::from((self.chr_bank_0 >> 4) & 1) * PRG_INNER_BANKS
+        } else {
+            0
+        };
         let prg_mode = (self.control >> 2) & 0b11;
-        let selected = usize::from(self.selected_prg_bank) % bank_count;
-
-        match prg_mode {
-            0 | 1 => {
-                let lower = (selected & !1) % bank_count;
-                if low { lower } else { (lower + 1) % bank_count }
-            }
+        let selected = usize::from(self.selected_prg_bank);
+        let inner = match prg_mode {
+            0 | 1 => (selected & !1) + usize::from(!low),
             2 => {
                 if low {
                     0
@@ -166,15 +248,123 @@ impl Mmc1 {
                 if low {
                     selected
                 } else {
-                    bank_count - 1
+                    inner_count - 1
                 }
             }
-        }
+        };
+        (outer + inner % inner_count) % self.prg_bank_count
     }
 
     fn read_bank(&self, bank: usize, addr: u16) -> u8 {
         let within_bank = (addr as usize) & 0x3FFF;
-        self.prg_rom[self.bank_offset(bank) + within_bank]
+        self.prg_rom[bank * PRG_BANK_BYTES + within_bank]
+    }
+
+    /// 4 KiB CHR banks mapped at PPU `$0000` and `$1000`.
+    fn chr_banks(&self) -> [usize; 2] {
+        let count = self.chr_data.len() / CHR_BANK_4K;
+        let (lo, hi) = if self.control & 0x10 == 0 {
+            let even = self.chr_bank_0 & 0x1E;
+            (even, even | 1)
+        } else {
+            (self.chr_bank_0, self.chr_bank_1)
+        };
+        [usize::from(lo) % count, usize::from(hi) % count]
+    }
+
+    /// Fills `out` with the currently mapped 8 KiB CHR window.
+    pub fn fill_chr_window(&self, out: &mut [u8; CHR_WINDOW_BYTES]) {
+        for (half, bank) in self.chr_banks().into_iter().enumerate() {
+            let src = bank * CHR_BANK_4K;
+            out[half * CHR_BANK_4K..(half + 1) * CHR_BANK_4K]
+                .copy_from_slice(&self.chr_data[src..src + CHR_BANK_4K]);
+        }
+    }
+
+    /// Returns `true` when mapped CHR is CHR-RAM.
+    #[must_use]
+    pub fn chr_writable(&self) -> bool {
+        self.chr_writable
+    }
+
+    /// Copies the PPU's (possibly written) CHR-RAM window back into the
+    /// banks it maps, before a register write remaps them.
+    pub fn sync_chr_ram_from_ppu_window(&mut self, window: &[u8; CHR_WINDOW_BYTES]) {
+        if !self.chr_writable {
+            return;
+        }
+        for (half, bank) in self.chr_banks().into_iter().enumerate() {
+            let dst = bank * CHR_BANK_4K;
+            self.chr_data[dst..dst + CHR_BANK_4K]
+                .copy_from_slice(&window[half * CHR_BANK_4K..(half + 1) * CHR_BANK_4K]);
+        }
+    }
+
+    /// Nametable mirroring selected by control bits 0-1.
+    #[must_use]
+    pub fn mirroring(&self) -> NametableMirroring {
+        match self.control & 0b11 {
+            0 => NametableMirroring::OneScreenLower,
+            1 => NametableMirroring::OneScreenUpper,
+            2 => NametableMirroring::Vertical,
+            _ => NametableMirroring::Horizontal,
+        }
+    }
+
+    /// Whether `$6000-$7FFF` currently reaches the work RAM chip.
+    fn prg_ram_enabled(&self) -> bool {
+        let snrom_disabled = self.chr_writable
+            && !self.has_outer_prg_bank()
+            && self.prg_ram.len() <= PRG_RAM_BANK_BYTES
+            && self.chr_bank_0 & 0x10 != 0;
+        !self.prg_ram.is_empty() && !self.prg_ram_disabled && !snrom_disabled
+    }
+
+    /// Byte offset of the 8 KiB work RAM bank mapped at `$6000`.
+    fn prg_ram_bank_offset(&self) -> usize {
+        let banks = self.prg_ram.len() / PRG_RAM_BANK_BYTES;
+        let bank = match banks {
+            0 | 1 => 0,
+            2 => usize::from((self.chr_bank_0 >> 3) & 1),
+            _ => usize::from((self.chr_bank_0 >> 2) & 3),
+        };
+        // Verified in nes-proof/src/mapper_mmc1_banking.rs: in bounds.
+        (bank % banks.max(1)) * PRG_RAM_BANK_BYTES
+    }
+
+    /// The `$6000-$7FFF` window, or `None` when the board has no work RAM.
+    #[must_use]
+    pub fn prg_ram_window(&self) -> Option<&[u8]> {
+        if self.prg_ram.is_empty() {
+            return None;
+        }
+        if !self.prg_ram_enabled() {
+            return Some(&super::PRG_RAM_OPEN_BUS);
+        }
+        let start = self.prg_ram_bank_offset();
+        self.prg_ram.get(start..start + PRG_RAM_BANK_BYTES)
+    }
+
+    /// Reads work RAM for the CPU bus; `None` outside `$6000-$7FFF` or when
+    /// the board has no work RAM.
+    #[must_use]
+    pub fn read_prg_ram(&self, addr: u16) -> Option<u8> {
+        if !(PRG_RAM_BASE..=PRG_RAM_END).contains(&addr) || self.prg_ram.is_empty() {
+            return None;
+        }
+        Some(if self.prg_ram_enabled() {
+            self.prg_ram[self.prg_ram_bank_offset() + usize::from(addr - PRG_RAM_BASE)]
+        } else {
+            0xFF
+        })
+    }
+
+    /// Writes work RAM from the CPU bus; ignored while disabled.
+    pub fn write_prg_ram(&mut self, addr: u16, value: u8) {
+        if (PRG_RAM_BASE..=PRG_RAM_END).contains(&addr) && self.prg_ram_enabled() {
+            let offset = self.prg_ram_bank_offset() + usize::from(addr - PRG_RAM_BASE);
+            self.prg_ram[offset] = value;
+        }
     }
 }
 
@@ -187,12 +377,15 @@ impl Mapper for Mmc1 {
         super::banked_slot(
             &self.prg_rom,
             self.prg_bank_for(slot < 2),
-            Self::PRG_BANK_BYTES,
+            PRG_BANK_BYTES,
             slot,
         )
     }
 
     fn write_prg(&mut self, addr: u16, value: u8) {
+        if addr < 0x8000 {
+            return;
+        }
         if value & 0x80 != 0 {
             self.reset_shift();
             self.control |= Self::CONTROL_RESET;
@@ -444,11 +637,13 @@ mod tests {
         let bank_count = 257_usize;
         let mut prg_rom = vec![0_u8; bank_count * bank_bytes];
         prg_rom[0] = 0x11;
-        prg_rom[bank_bytes * (bank_count - 1)] = 0xEE;
+        prg_rom[bank_bytes * 15] = 0xEE;
 
         let m = Mmc1::from_prg_rom(prg_rom, 1);
         assert_eq!(m.prg_bank_count, bank_count);
         assert_eq!(m.read_prg(0x8000), 0x11);
+        // MMC1 reaches 16 banks per 256 KiB half; the fixed bank is the last
+        // one of the selected half, not the last bank of an oversized ROM.
         assert_eq!(m.read_prg(0xC000), 0xEE);
     }
 
@@ -498,5 +693,114 @@ mod tests {
 
         // Before ORing: 0x03. OR with 0x0C (CONTROL_RESET). Expected: 0x0F
         assert_eq!(m.control, 0x0F);
+    }
+
+    /// Writes a 5-bit value to an MMC1 register through the serial port.
+    fn write_reg(m: &mut Mmc1, addr: u16, value: u8) {
+        for bit in 0..5 {
+            m.write_prg(addr, (value >> bit) & 1);
+        }
+    }
+
+    fn chr_rom_with_tags(banks_4k: usize) -> Vec<u8> {
+        let mut chr = vec![0_u8; banks_4k * CHR_BANK_4K];
+        for bank in 0..banks_4k {
+            chr[bank * CHR_BANK_4K] = bank as u8;
+        }
+        chr
+    }
+
+    #[test]
+    fn chr_8k_mode_ignores_low_bit_and_4k_mode_uses_both_registers() {
+        let mut m = Mmc1::from_prg_chr(vec![0; 128 * 1024], chr_rom_with_tags(32), 0, 0);
+        let mut window = [0_u8; CHR_WINDOW_BYTES];
+        write_reg(&mut m, 0x8000, 0x0C); // 8 KiB CHR mode
+        write_reg(&mut m, 0xA000, 5);
+        m.fill_chr_window(&mut window);
+        assert_eq!((window[0], window[CHR_BANK_4K]), (4, 5));
+
+        write_reg(&mut m, 0x8000, 0x1C); // 4 KiB CHR mode
+        write_reg(&mut m, 0xC000, 9);
+        m.fill_chr_window(&mut window);
+        assert_eq!((window[0], window[CHR_BANK_4K]), (5, 9));
+        assert!(!m.chr_writable());
+    }
+
+    #[test]
+    fn chr_ram_writes_survive_bank_switches() {
+        let mut m = Mmc1::from_prg_chr(vec![0; 128 * 1024], Vec::new(), 8 * 1024, 0);
+        let mut window = [0_u8; CHR_WINDOW_BYTES];
+        window[0x1234] = 0xAB;
+        m.sync_chr_ram_from_ppu_window(&window);
+        write_reg(&mut m, 0x8000, 0x1C);
+        write_reg(&mut m, 0xA000, 1); // swap the two 4 KiB halves
+        write_reg(&mut m, 0xC000, 0);
+        let mut out = [0_u8; CHR_WINDOW_BYTES];
+        m.fill_chr_window(&mut out);
+        assert_eq!(out[0x0234], 0xAB);
+    }
+
+    #[test]
+    fn control_selects_all_four_mirroring_modes() {
+        let mut m = Mmc1::new(8, 1);
+        for (value, mirroring) in [
+            (0, NametableMirroring::OneScreenLower),
+            (1, NametableMirroring::OneScreenUpper),
+            (2, NametableMirroring::Vertical),
+            (3, NametableMirroring::Horizontal),
+        ] {
+            write_reg(&mut m, 0x8000, 0x0C | value);
+            assert_eq!(m.mirroring(), mirroring);
+        }
+    }
+
+    #[test]
+    fn prg_bank_bit4_disables_work_ram() {
+        let mut m = Mmc1::from_prg_chr(vec![0; 128 * 1024], chr_rom_with_tags(32), 0, 8 * 1024);
+        m.write_prg_ram(0x6000, 0x42);
+        write_reg(&mut m, 0xE000, 0x10);
+        assert_eq!(m.read_prg_ram(0x6000), Some(0xFF));
+        m.write_prg_ram(0x6000, 0x99);
+        write_reg(&mut m, 0xE000, 0x00);
+        assert_eq!(m.read_prg_ram(0x6000), Some(0x42));
+    }
+
+    #[test]
+    fn snrom_chr_bit4_disables_work_ram_only_on_chr_ram_boards() {
+        let mut snrom = Mmc1::from_prg_chr(vec![0; 128 * 1024], Vec::new(), 8 * 1024, 8 * 1024);
+        snrom.write_prg_ram(0x6000, 0x42);
+        write_reg(&mut snrom, 0xA000, 0x10);
+        assert_eq!(snrom.read_prg_ram(0x6000), Some(0xFF));
+
+        let mut skrom = Mmc1::from_prg_chr(vec![0; 128 * 1024], chr_rom_with_tags(32), 0, 8 * 1024);
+        skrom.write_prg_ram(0x6000, 0x42);
+        write_reg(&mut skrom, 0xA000, 0x10);
+        assert_eq!(skrom.read_prg_ram(0x6000), Some(0x42));
+    }
+
+    #[test]
+    fn sxrom_chr_bits_select_work_ram_bank_and_prg_half() {
+        let mut prg = vec![0_u8; 512 * 1024];
+        prg[16 * PRG_BANK_BYTES] = 0x55; // first bank of the upper 256 KiB
+        prg[31 * PRG_BANK_BYTES] = 0x66; // its last bank
+        let mut m = Mmc1::from_prg_chr(prg, Vec::new(), 8 * 1024, 32 * 1024);
+        m.write_prg_ram(0x6000, 1);
+        write_reg(&mut m, 0xA000, 0x0C); // WRAM bank 3
+        m.write_prg_ram(0x6000, 4);
+        assert_eq!(m.read_prg_ram(0x6000), Some(4));
+        write_reg(&mut m, 0xA000, 0x00);
+        assert_eq!(m.read_prg_ram(0x6000), Some(1));
+
+        write_reg(&mut m, 0xA000, 0x10); // PRG A18
+        write_reg(&mut m, 0xE000, 0);
+        assert_eq!(m.read_prg(0x8000), 0x55);
+        assert_eq!(m.read_prg(0xC000), 0x66);
+    }
+
+    #[test]
+    fn board_without_work_ram_answers_none() {
+        let m = Mmc1::from_prg_chr(vec![0; 128 * 1024], chr_rom_with_tags(32), 0, 0);
+        assert_eq!(m.read_prg_ram(0x6000), None);
+        assert!(m.prg_ram_window().is_none());
     }
 }

@@ -223,6 +223,16 @@ impl Fme7 {
         self.irq_pending
     }
 
+    /// Whether the IRQ flag could be set within the next `cycles` CPU cycles
+    /// without a register write: the counter must be running, IRQs enabled,
+    /// and the counter close enough to underflow.
+    #[must_use]
+    pub fn irq_may_rise_within(&self, cycles: u8) -> bool {
+        self.irq_control & IRQ_ENABLE != 0
+            && self.irq_control & IRQ_COUNTER_ENABLE != 0
+            && self.irq_counter <= u16::from(cycles)
+    }
+
     /// Advances the FME-7 IRQ counter for a single PPU dot.
     ///
     /// The counter is CPU-cycle clocked, but this core only exposes a per-PPU-dot
@@ -653,5 +663,33 @@ mod tests {
         assert_eq!(restored.mirroring(), NametableMirroring::OneScreenLower);
         assert_eq!(restored.read_prg(0x6000), 0x9A);
         assert_eq!(restored.irq_counter, 0x1234);
+    }
+
+    /// Soundness of the core's poll-split gate: when `irq_may_rise_within`
+    /// says no, running that many CPU cycles never sets the IRQ flag, and it
+    /// says no once the counter is out of reach.
+    #[test]
+    fn fme7_irq_may_rise_within_matches_underflow() {
+        for counter in 0..=12u8 {
+            for cycles in 1..=7u8 {
+                let mut m = Fme7::from_prg_chr(prg_with_bank_markers(4), chr_with_bank_markers(8));
+                select(&mut m, 0xE, counter);
+                select(&mut m, 0xF, 0);
+                select(&mut m, 0xD, IRQ_COUNTER_ENABLE | IRQ_ENABLE);
+                let may = m.irq_may_rise_within(cycles);
+                for _ in 0..u32::from(cycles) * 3 {
+                    m.on_ppu_dot(0, 0, false, 0);
+                }
+                if m.irq_pending() {
+                    assert!(may, "counter {counter} cycles {cycles}");
+                }
+                if counter > cycles {
+                    assert!(!may, "counter {counter} cycles {cycles}");
+                }
+            }
+        }
+        let mut off = Fme7::from_prg_chr(prg_with_bank_markers(4), chr_with_bank_markers(8));
+        select(&mut off, 0xD, IRQ_COUNTER_ENABLE);
+        assert!(!off.irq_may_rise_within(7), "IRQ disabled");
     }
 }

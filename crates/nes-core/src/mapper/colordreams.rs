@@ -36,7 +36,18 @@ impl ColorDreams {
     /// - PRG is zero-padded to at least one 32KB bank and rounded up to a full bank.
     /// - Non-empty CHR is rounded up to a full 8KB window.
     #[must_use]
-    pub fn from_prg_chr(mut prg_rom: Vec<u8>, chr_rom: Vec<u8>) -> Self {
+    pub fn from_prg_chr(prg_rom: Vec<u8>, chr_rom: Vec<u8>) -> Self {
+        Self::with_chr_ram_bytes(prg_rom, chr_rom, CHR_WINDOW_BYTES)
+    }
+
+    /// Like [`Self::from_prg_chr`], with `chr_ram_bytes` of CHR-RAM (at
+    /// least 8 KiB) when `chr_rom` is empty.
+    #[must_use]
+    pub fn with_chr_ram_bytes(
+        mut prg_rom: Vec<u8>,
+        chr_rom: Vec<u8>,
+        chr_ram_bytes: usize,
+    ) -> Self {
         if prg_rom.len() < PRG_BANK_32K {
             prg_rom.resize(PRG_BANK_32K, 0);
         }
@@ -46,7 +57,7 @@ impl ColorDreams {
         }
 
         let (mut chr_data, chr_writable) = if chr_rom.is_empty() {
-            (vec![0_u8; CHR_WINDOW_BYTES], true)
+            (vec![0_u8; chr_ram_bytes.max(CHR_WINDOW_BYTES)], true)
         } else {
             (chr_rom, false)
         };
