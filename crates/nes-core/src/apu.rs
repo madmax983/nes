@@ -941,6 +941,22 @@ impl Apu {
         self.half_frame_ticks
     }
 
+    /// Whether the APU IRQ line could rise within the next `cycles` CPU
+    /// cycles if the CPU touches no APU register meanwhile.
+    ///
+    /// Conservative: `false` means it certainly stays as it is, `true` only
+    /// that it might. The core uses it to skip the mid-instruction IRQ poll
+    /// split when nothing can change (see ADR 0010).
+    #[must_use]
+    pub fn irq_may_rise_within(&self, cycles: u8) -> bool {
+        let frame_irq = !self.frame_mode_5
+            && !self.frame_irq_inhibit
+            && self.frame_cycle.saturating_add(u16::from(cycles)) >= FRAME_STEP_4;
+        // A DMC IRQ rises when the last sample byte is fetched.
+        let dmc_irq = self.dmc.irq_enabled && self.dmc.bytes_remaining <= 1;
+        frame_irq || dmc_irq
+    }
+
     /// Returns combined frame IRQ or DMC IRQ pending state.
     #[must_use]
     pub fn irq_pending(&self) -> bool {
@@ -1382,5 +1398,34 @@ mod tests {
         dmc.load_sample(0xAA);
         assert_eq!(dmc.bytes_remaining, 0);
         assert!(dmc.irq_pending, "finishing the sample should latch DMC IRQ");
+    }
+
+    /// Soundness of the core's poll-split gate: the frame IRQ only rises in
+    /// a window `irq_may_rise_within` flagged, and inhibit or 5-step mode
+    /// rule it out.
+    #[test]
+    fn frame_irq_rises_only_when_predicted() {
+        let mut apu = Apu::new();
+        let mut flagged = 0_u32;
+        for _ in 0..u32::from(FRAME_STEP_4) + 10 {
+            let may = apu.irq_may_rise_within(1);
+            flagged += u32::from(may);
+            let before = apu.irq_pending();
+            let _ = apu.step_cpu_cycle(false);
+            if apu.irq_pending() && !before {
+                assert!(may, "rose at frame cycle {}", apu.frame_cycle);
+            }
+        }
+        assert!(apu.irq_pending());
+        assert!((1..4).contains(&flagged), "flagged {flagged} cycles");
+
+        let mut inhibited = Apu::new();
+        inhibited.write_register(0x4017, 0x40);
+        inhibited.frame_cycle = FRAME_STEP_4 - 1;
+        assert!(!inhibited.irq_may_rise_within(7));
+        let mut five = Apu::new();
+        five.write_register(0x4017, 0x80);
+        five.frame_cycle = FRAME_STEP_4 - 1;
+        assert!(!five.irq_may_rise_within(7));
     }
 }

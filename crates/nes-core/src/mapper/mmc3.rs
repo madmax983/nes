@@ -66,6 +66,15 @@ pub struct Mmc3 {
     prev_a12: bool,
     /// Number of consecutive PPU dots A12 has been low. Transient; not snapshotted.
     a12_low_dots: u16,
+    /// A12 of the address the PPU left on its bus outside rendering fetches
+    /// (the VRAM address `v` after a `$2006`/`$2007` access; low after a
+    /// rendering line, which ends on nametable fetches). Transient.
+    #[serde(default)]
+    idle_a12: bool,
+    /// MMC3A-style IRQ (NES 2.0 submapper 4): reloading a counter that was
+    /// already zero raises no IRQ unless `$C001` requested the reload.
+    #[serde(default)]
+    alt_irq: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,15 +135,25 @@ impl Mmc3 {
             prg_ram_write_protect: false,
             prev_a12: false,
             a12_low_dots: 0,
+            idle_a12: false,
+            alt_irq: false,
         }
     }
 
     /// Builds MMC3 from raw ROM metadata.
     #[must_use]
-    pub fn from_prg_chr(
+    pub fn from_prg_chr(prg_rom: Vec<u8>, chr_rom: Vec<u8>, mirroring: NametableMirroring) -> Self {
+        Self::with_chr_ram_bytes(prg_rom, chr_rom, mirroring, CHR_WINDOW_BYTES)
+    }
+
+    /// Like [`Self::from_prg_chr`], with `chr_ram_bytes` of CHR-RAM (at
+    /// least 8 KiB) when `chr_rom` is empty, e.g. 32 KiB on TGROM boards.
+    #[must_use]
+    pub fn with_chr_ram_bytes(
         mut prg_rom: Vec<u8>,
         chr_rom: Vec<u8>,
         mirroring: NametableMirroring,
+        chr_ram_bytes: usize,
     ) -> Self {
         let min_prg_bytes = 4 * PRG_BANK_8K;
         if prg_rom.len() < min_prg_bytes {
@@ -147,7 +166,7 @@ impl Mmc3 {
         let prg_bank_count_8k = (prg_rom.len() / PRG_BANK_8K) as u8;
 
         let (mut chr_data, chr_writable) = if chr_rom.is_empty() {
-            (vec![0_u8; CHR_WINDOW_BYTES], true)
+            (vec![0_u8; chr_ram_bytes.max(CHR_WINDOW_BYTES)], true)
         } else {
             (chr_rom, false)
         };
@@ -179,6 +198,8 @@ impl Mmc3 {
             prg_ram_write_protect: false,
             prev_a12: false,
             a12_low_dots: 0,
+            idle_a12: false,
+            alt_irq: false,
         }
     }
 
@@ -407,8 +428,30 @@ impl Mmc3 {
     /// PPUCTRL-derived dot), which mistimed or dropped IRQs — the bug that broke
     /// screen splits in games such as Tecmo Super Bowl.
     pub fn on_ppu_dot(&mut self, scanline: u16, dot: u16, rendering_enabled: bool, ppu_ctrl: u8) {
-        let a12 = Self::a12_high(scanline, dot, rendering_enabled, ppu_ctrl);
+        let a12 = if Self::is_fetching(scanline, rendering_enabled) {
+            self.idle_a12 = false;
+            Self::a12_high(scanline, dot, rendering_enabled, ppu_ctrl)
+        } else {
+            self.idle_a12
+        };
+        self.observe_a12(a12);
+    }
 
+    /// Records the PPU address the CPU just put on the PPU bus through a
+    /// `$2006` write or a `$2007` access (the post-increment `v`). Outside
+    /// rendering fetches the bus keeps this address, so its A12 can clock the
+    /// counter: blargg's `mmc3_test_2` clocks it exactly this way.
+    pub fn set_ppu_bus_addr(&mut self, addr: u16) {
+        self.idle_a12 = addr & 0x1000 != 0;
+    }
+
+    /// Whether the PPU drives its own fetch addresses on this line.
+    const fn is_fetching(scanline: u16, rendering_enabled: bool) -> bool {
+        rendering_enabled && (scanline < 240 || scanline == 261)
+    }
+
+    /// Feeds one dot's A12 level through the edge filter.
+    fn observe_a12(&mut self, a12: bool) {
         if a12 {
             // Rising edge: only clock if A12 has been low long enough to clear
             // the hardware filter (this rejects the many short nametable→pattern
@@ -439,11 +482,16 @@ impl Mmc3 {
         if first > last {
             return;
         }
-        let is_rendering_line = scanline < 240 || scanline == 261;
-        if !rendering_enabled || !is_rendering_line {
-            self.a12_low_run(last - first + 1);
+        if !Self::is_fetching(scanline, rendering_enabled) {
+            if self.idle_a12 {
+                // A12 held high: at most the first dot is a rising edge.
+                self.observe_a12(true);
+            } else {
+                self.a12_low_run(last - first + 1);
+            }
             return;
         }
+        self.idle_a12 = false;
         // The fetch windows of `a12_high`: in a window that reads the low
         // pattern table (or no pattern table) A12 stays low for every dot,
         // so the run only lengthens; elsewhere step dot by dot.
@@ -490,6 +538,9 @@ impl Mmc3 {
     /// reloads to `L`, then decrements on each following clock, so the IRQ fires
     /// on the `(L + 1)`-th clock.
     fn clock_irq_counter(&mut self) {
+        // MMC3A ("alternate") only raises IRQ when the counter goes from
+        // non-zero to zero or a `$C001` reload lands on zero.
+        let alt_may_fire = self.irq_counter != 0 || self.irq_reload;
         if self.irq_counter == 0 || self.irq_reload {
             self.irq_counter = self.irq_latch;
             self.irq_reload = false;
@@ -497,9 +548,37 @@ impl Mmc3 {
             self.irq_counter -= 1;
         }
 
-        if self.irq_counter == 0 && self.irq_enabled {
+        if self.irq_counter == 0 && self.irq_enabled && (!self.alt_irq || alt_may_fire) {
             self.irq_pending = true;
         }
+    }
+
+    /// Whether the IRQ flag could be set by the next one or two counter
+    /// clocks. A12 rises at most once per scanline (341 dots) while
+    /// rendering, and `$2006`/`$2007` clocks arrive through CPU writes the
+    /// core handles separately, so one instruction sees at most one or two.
+    ///
+    /// Conservative (ignores the MMC3A restriction): `false` means the flag
+    /// cannot rise before the CPU next writes a mapper register.
+    #[must_use]
+    pub fn irq_may_rise_soon(&self) -> bool {
+        if !self.irq_enabled {
+            return false;
+        }
+        let next = |counter: u8, reload: bool| {
+            if counter == 0 || reload {
+                self.irq_latch
+            } else {
+                counter - 1
+            }
+        };
+        let first = next(self.irq_counter, self.irq_reload);
+        first == 0 || next(first, false) == 0
+    }
+
+    /// Selects MMC3A-style ("alternate") IRQ behavior; see `alt_irq`.
+    pub fn set_alt_irq(&mut self, alt: bool) {
+        self.alt_irq = alt;
     }
 
     /// Reconstructs the PPU A12 level (address bit 12) for a given PPU dot.
@@ -1119,5 +1198,85 @@ mod more_tests {
         let state = m.state();
         assert!(!state.irq_enabled);
         assert!(!state.irq_pending);
+    }
+
+    /// The two `$2006` writes of blargg's `clock_counter`: v goes to `$1010`
+    /// and back to `$0000`, with dots passing while rendering is off.
+    fn clock_via_ppuaddr(m: &mut Mmc3) {
+        m.set_ppu_bus_addr(0x1010);
+        m.on_ppu_dot_span(241, 0, 30, false, 0);
+        m.set_ppu_bus_addr(0x0000);
+        m.on_ppu_dot_span(241, 31, 60, false, 0);
+    }
+
+    #[test]
+    fn ppuaddr_a12_toggle_clocks_counter_while_rendering_is_off() {
+        let mut m = Mmc3::new(8, 8);
+        m.write_prg(0xC000, 1); // latch
+        m.write_prg(0xC001, 0); // reload on next clock
+        m.write_prg(0xE001, 0); // enable IRQ
+        m.on_ppu_dot_span(241, 0, 40, false, 0); // settle the A12 filter
+        clock_via_ppuaddr(&mut m); // reload to 1
+        assert!(!m.irq_pending());
+        clock_via_ppuaddr(&mut m); // 1 -> 0
+        assert!(m.irq_pending());
+    }
+
+    #[test]
+    fn a12_held_high_clocks_once() {
+        let mut m = Mmc3::new(8, 8);
+        m.write_prg(0xC000, 5);
+        m.write_prg(0xC001, 0);
+        m.on_ppu_dot_span(241, 0, 40, false, 0);
+        m.set_ppu_bus_addr(0x3F00); // palette address: A12 high
+        m.on_ppu_dot_span(241, 41, 300, false, 0);
+        m.on_ppu_dot_span(242, 0, 340, false, 0);
+        assert_eq!(m.irq_counter, 5, "one rising edge, one reload");
+    }
+
+    #[test]
+    fn mmc3a_alt_irq_skips_natural_zero_reload() {
+        for (alt, fires) in [(false, true), (true, false)] {
+            let mut m = Mmc3::new(8, 8);
+            m.set_alt_irq(alt);
+            m.write_prg(0xE001, 0);
+            m.irq_counter = 0; // reached 0 by counting, no reload request
+            m.clock_irq_counter(); // latch 0: reload to 0
+            assert_eq!(m.irq_pending(), fires, "alt={alt}");
+        }
+    }
+
+    /// Soundness of the core's poll-split gate: whenever `irq_may_rise_soon`
+    /// says no, two counter clocks never set the IRQ flag.
+    #[test]
+    fn irq_may_rise_soon_is_never_wrong_when_it_says_no() {
+        let mut said_yes = 0;
+        for enabled in [false, true] {
+            for reload in [false, true] {
+                for latch in 0..=4u8 {
+                    for counter in 0..=4u8 {
+                        let mut m = Mmc3::new(8, 8);
+                        m.irq_enabled = enabled;
+                        m.irq_reload = reload;
+                        m.irq_latch = latch;
+                        m.irq_counter = counter;
+                        let may = m.irq_may_rise_soon();
+                        said_yes += usize::from(may);
+                        m.clock_irq_counter();
+                        m.clock_irq_counter();
+                        if !may {
+                            assert!(!m.irq_pending(), "{enabled} {reload} {latch} {counter}");
+                        }
+                    }
+                }
+            }
+        }
+        // It is not trivially `true`: a far-off counter answers no.
+        assert!((1..2 * 2 * 5 * 5).contains(&said_yes));
+        let mut far = Mmc3::new(8, 8);
+        far.irq_enabled = true;
+        far.irq_latch = 50;
+        far.irq_counter = 30;
+        assert!(!far.irq_may_rise_soon());
     }
 }

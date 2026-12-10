@@ -320,6 +320,9 @@ pub struct Ppu {
     /// every other case (backgrounds then read `live_chr`), keeping the common
     /// path allocation-free. Transient; re-derived from the mapper after load.
     bg_chr: Option<Box<[u8; CHR_BYTES]>>,
+    /// PPUDATA pattern reads use `bg_chr` (MMC5 8x16 mode, "B" set written
+    /// last). Transient; re-derived from the mapper after load.
+    ppudata_uses_bg_chr: bool,
     live_ctrl: u8,
     live_scroll_x: u8,
     live_scroll_y: u8,
@@ -548,6 +551,7 @@ impl Ppu {
             live_chr: Box::new([0; CHR_BYTES]),
             pending_live_chr_updates: VecDeque::new(),
             bg_chr: None,
+            ppudata_uses_bg_chr: false,
             live_ctrl: 0,
             live_scroll_x: 0,
             live_scroll_y: 0,
@@ -628,6 +632,12 @@ impl Ppu {
             self.pending_live_chr_updates.clear();
         }
         self.mark_render_state_dirty();
+    }
+
+    /// Routes PPUDATA (`$2007`) pattern reads through the background ("B")
+    /// window while one is set (MMC5 8x16 mode after a `$5128-$512B` write).
+    pub fn set_ppudata_uses_bg_chr(&mut self, enabled: bool) {
+        self.ppudata_uses_bg_chr = enabled;
     }
 
     /// Sets (or clears) the separate background CHR window used by MMC5 8x16
@@ -1333,6 +1343,12 @@ impl Ppu {
         for (pixel, out) in self.framebuffer.iter().zip(frame.iter_mut()) {
             *out = FRAMEBUFFER_RGB565_LUT[*pixel as usize];
         }
+    }
+
+    /// Returns the current VRAM address (`v`).
+    #[must_use]
+    pub const fn vram_addr(&self) -> u16 {
+        self.vram_addr
     }
 
     /// Returns `PPUCTRL`.
@@ -2488,7 +2504,10 @@ impl Ppu {
     fn read_ppu_data(&self, addr: u16) -> u8 {
         let addr = addr & PPU_ADDR_MASK;
         match addr {
-            0x0000..=0x1FFF => self.chr[addr as usize],
+            0x0000..=0x1FFF => match &self.bg_chr {
+                Some(bg) if self.ppudata_uses_bg_chr => bg[addr as usize],
+                _ => self.chr[addr as usize],
+            },
             0x2000..=0x3EFF => {
                 let index = self.nametable_index(addr);
                 self.nametable_ram[index]

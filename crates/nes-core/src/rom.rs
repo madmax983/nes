@@ -39,6 +39,24 @@ pub struct InesRom<'a> {
     pub chr_rom: &'a [u8],
     /// Cartridge nametable mirroring mode.
     pub mirroring: NametableMirroring,
+    /// NES 2.0 submapper number (`0` for iNES 1.0 headers).
+    pub submapper: u8,
+    /// NES 2.0 PRG-RAM size in bytes, volatile plus battery-backed. `None`
+    /// for iNES 1.0 headers, which cannot say.
+    pub prg_ram_bytes: Option<usize>,
+    /// NES 2.0 CHR-RAM size in bytes, volatile plus battery-backed. `None`
+    /// for iNES 1.0 headers, which cannot say.
+    pub chr_ram_bytes: Option<usize>,
+}
+
+/// Decodes one NES 2.0 RAM size nibble: `0` is none, otherwise
+/// `64 << shift` bytes.
+fn nes2_ram_bytes(shift: u8) -> usize {
+    if shift == 0 {
+        0
+    } else {
+        64_usize << shift.min(14)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,14 +153,16 @@ pub fn parse_ines(bytes: &[u8]) -> Result<InesRom<'_>, RomError> {
         NametableMirroring::Horizontal
     };
 
+    let mut submapper = 0;
+    let mut prg_ram_bytes = None;
+    let mut chr_ram_bytes = None;
     let (mapper_id, prg_banks, chr_banks) = if is_nes2 {
         let mapper_low = (flags6 >> 4) | (flags7 & 0xF0);
         let mapper_high = bytes[8] & 0x0F;
         let mapper_extended = ((mapper_high as u16) << 8) | mapper_low as u16;
-        let submapper = bytes[8] >> 4;
-        if submapper != 0 {
-            return Err(RomError::UnsupportedNes2Submapper(submapper));
-        }
+        submapper = bytes[8] >> 4;
+        prg_ram_bytes = Some(nes2_ram_bytes(bytes[10] & 0x0F) + nes2_ram_bytes(bytes[10] >> 4));
+        chr_ram_bytes = Some(nes2_ram_bytes(bytes[11] & 0x0F) + nes2_ram_bytes(bytes[11] >> 4));
         if mapper_high != 0 {
             return Err(RomError::UnsupportedNes2ExtendedMapper(mapper_extended));
         }
@@ -195,6 +215,9 @@ pub fn parse_ines(bytes: &[u8]) -> Result<InesRom<'_>, RomError> {
         prg_rom: &bytes[prg_start..prg_end],
         chr_rom: &bytes[prg_end..chr_end],
         mirroring,
+        submapper,
+        prg_ram_bytes,
+        chr_ram_bytes,
     })
 }
 
@@ -357,14 +380,29 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ines_nes2_submapper_is_rejected() {
+    fn test_parse_ines_nes2_submapper_and_ram_sizes() {
         let mut bytes = vec![0; 16 + 16 * 1024];
         bytes[0..4].copy_from_slice(&INES_MAGIC);
         bytes[4] = 1; // 1 PRG bank
         bytes[7] = 0b0000_1000; // NES 2.0 marker
         bytes[8] = 0x10; // Submapper 1
-        let err = parse_ines(&bytes).unwrap_err();
-        assert_eq!(err, RomError::UnsupportedNes2Submapper(1));
+        bytes[10] = 0x70; // 8 KiB battery-backed PRG-RAM
+        bytes[11] = 0x09; // 32 KiB CHR-RAM
+        let rom = parse_ines(&bytes).unwrap();
+        assert_eq!(rom.submapper, 1);
+        assert_eq!(rom.prg_ram_bytes, Some(8 * 1024));
+        assert_eq!(rom.chr_ram_bytes, Some(32 * 1024));
+    }
+
+    #[test]
+    fn test_parse_ines_ines1_has_no_ram_sizes() {
+        let mut bytes = vec![0; 16 + 16 * 1024];
+        bytes[0..4].copy_from_slice(&INES_MAGIC);
+        bytes[4] = 1;
+        let rom = parse_ines(&bytes).unwrap();
+        assert_eq!(rom.submapper, 0);
+        assert_eq!(rom.prg_ram_bytes, None);
+        assert_eq!(rom.chr_ram_bytes, None);
     }
 
     #[test]

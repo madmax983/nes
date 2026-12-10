@@ -21,7 +21,13 @@ use crate::mapper::{
     Mmc4State, Mmc5, Mmc5State, Namco108, Namco108State, Nrom, PRG_SLOT_BYTES, Uxrom, UxromState,
 };
 use crate::ppu::{CHR_FETCH_BUF_LEN, DotSpan, Ppu, PpuSnapshot};
-use crate::rom::{NametableMirroring, RomError, parse_ines};
+use crate::rom::{InesRom, NametableMirroring, RomError, parse_ines};
+
+/// NES 2.0 submapper of mapper 4 for MMC3A-style ("alternate") IRQs.
+const MMC3A_SUBMAPPER: u8 = 4;
+
+/// Work RAM assumed for boards whose iNES 1.0 header cannot state its size.
+const PRG_RAM_DEFAULT_BYTES: usize = 8 * 1024;
 use crate::scheduler::{Scheduler, SchedulerSnapshot};
 
 const DEFAULT_START_PC: u16 = 0xC000;
@@ -382,7 +388,7 @@ impl LoadedMapper {
     fn has_prg_ram_window(&self) -> bool {
         matches!(
             self,
-            Self::Mmc3(_) | Self::Fme7(_) | Self::Mmc4(_) | Self::Mmc5(_)
+            Self::Mmc1(_) | Self::Mmc3(_) | Self::Fme7(_) | Self::Mmc4(_) | Self::Mmc5(_)
         )
     }
 
@@ -390,6 +396,7 @@ impl LoadedMapper {
     /// (see `prg_ram_window` on the mappers with work RAM).
     fn prg_ram_window(&self) -> Option<&[u8]> {
         match self {
+            Self::Mmc1(mapper) => mapper.prg_ram_window(),
             Self::Mmc3(mapper) => mapper.prg_ram_window(),
             Self::Fme7(mapper) => mapper.prg_ram_window(),
             Self::Mmc4(mapper) => mapper.prg_ram_window(),
@@ -403,6 +410,7 @@ impl LoadedMapper {
     /// so the CPU flat image at `$6000..=$7FFF` is left untouched.
     fn read_prg_ram(&self, addr: u16) -> Option<u8> {
         match self {
+            Self::Mmc1(mapper) => mapper.read_prg_ram(addr),
             Self::Mmc3(mapper) => mapper.read_prg_ram(addr),
             Self::Fme7(mapper) => mapper.read_prg_ram(addr),
             Self::Mmc4(mapper) => mapper.read_prg_ram(addr),
@@ -415,6 +423,7 @@ impl LoadedMapper {
     /// work RAM ignore the write.
     fn write_prg_ram(&mut self, addr: u16, value: u8) {
         match self {
+            Self::Mmc1(mapper) => mapper.write_prg_ram(addr, value),
             Self::Mmc3(mapper) => mapper.write_prg_ram(addr, value),
             Self::Fme7(mapper) => mapper.write_prg_ram(addr, value),
             Self::Mmc4(mapper) => mapper.write_prg_ram(addr, value),
@@ -431,6 +440,10 @@ impl LoadedMapper {
     /// buffer so no 8KB array is ever returned by value.
     fn fill_chr_window(&self, out: &mut [u8; CHR_8K_BYTES]) -> Option<bool> {
         let writable = match self {
+            Self::Mmc1(mapper) => {
+                mapper.fill_chr_window(out);
+                mapper.chr_writable()
+            }
             Self::Mmc3(mapper) => {
                 mapper.fill_chr_window(out);
                 mapper.chr_writable()
@@ -489,6 +502,14 @@ impl LoadedMapper {
         }
     }
 
+    /// Whether PPUDATA pattern reads use the background ("B") window.
+    fn ppudata_uses_bg_set(&self) -> bool {
+        match self {
+            Self::Mmc5(mapper) => mapper.ppudata_uses_bg_set(),
+            _ => false,
+        }
+    }
+
     /// Consumes the MMC5 "background CHR window changed" flag (the 8x16-sprite
     /// latch flipped). Always `false` for other mappers.
     fn take_chr_bg_dirty(&mut self) -> bool {
@@ -500,6 +521,7 @@ impl LoadedMapper {
 
     fn mirroring_override(&self) -> Option<NametableMirroring> {
         match self {
+            Self::Mmc1(mapper) => Some(mapper.mirroring()),
             Self::Axrom(mapper) => Some(mapper.mirroring()),
             Self::Mmc3(mapper) => Some(mapper.mirroring()),
             Self::Fme7(mapper) => Some(mapper.mirroring()),
@@ -530,11 +552,31 @@ impl LoadedMapper {
         }
     }
 
+    /// Tells the mapper which address the CPU just put on the PPU bus via
+    /// `$2006`/`$2007` (only MMC3 watches it, for A12 clocking).
+    fn set_ppu_bus_addr(&mut self, addr: u16) {
+        if let Self::Mmc3(mapper) = self {
+            mapper.set_ppu_bus_addr(addr);
+        }
+    }
+
     fn irq_pending(&self) -> bool {
         match self {
             Self::Mmc3(mapper) => mapper.irq_pending(),
             Self::Fme7(mapper) => mapper.irq_pending(),
             Self::Mmc5(mapper) => mapper.irq_pending(),
+            _ => false,
+        }
+    }
+
+    /// Whether this mapper's IRQ flag could rise within `cycles` CPU cycles
+    /// with no CPU access to the mapper. Conservative: `true` may be wrong,
+    /// `false` never is.
+    fn irq_may_rise_within(&self, cycles: u8) -> bool {
+        match self {
+            Self::Mmc3(mapper) => mapper.irq_may_rise_soon(),
+            Self::Fme7(mapper) => mapper.irq_may_rise_within(cycles),
+            Self::Mmc5(mapper) => mapper.irq_may_rise_soon(),
             _ => false,
         }
     }
@@ -627,6 +669,7 @@ impl LoadedMapper {
 
     fn sync_chr_ram_from_ppu_window(&mut self, window: &[u8; CHR_8K_BYTES]) {
         match self {
+            Self::Mmc1(mapper) => mapper.sync_chr_ram_from_ppu_window(window),
             Self::Cnrom(mapper) => mapper.sync_chr_ram_from_ppu_window(window),
             Self::Gxrom(mapper) => mapper.sync_chr_ram_from_ppu_window(window),
             Self::Mmc3(mapper) => mapper.sync_chr_ram_from_ppu_window(window),
@@ -644,6 +687,7 @@ impl LoadedMapper {
     #[must_use]
     fn chr_writable(&self) -> bool {
         match self {
+            Self::Mmc1(mapper) => mapper.chr_writable(),
             Self::Cnrom(mapper) => mapper.chr_writable(),
             Self::Gxrom(mapper) => mapper.chr_writable(),
             Self::Mmc3(mapper) => mapper.chr_writable(),
@@ -755,7 +799,7 @@ impl LoadedMapper {
                     debug_assert!(false, "mapper delta kind must match mapper variant");
                     return;
                 };
-                mapper.restore_state(*state);
+                mapper.restore_state(state.clone());
             }
             MapperDeltaKind::Cnrom(state) => {
                 let Self::Cnrom(mapper) = self else {
@@ -943,6 +987,9 @@ pub struct NesCore {
     /// [`LoadedMapper::fill_chr_window`] and immediately consumed by the PPU,
     /// so no 8KB array is ever held on the task stack or returned by value.
     chr_scratch: Box<[u8; CHR_8K_BYTES]>,
+    /// The cartridge's NES 2.0 header says it has no work RAM: `$6000-$7FFF`
+    /// is open bus (reads return the address high byte; writes are lost).
+    prg_ram_absent: bool,
 }
 
 /// Errors that can occur when interacting with the [`NesCore`].
@@ -1000,6 +1047,7 @@ impl NesCore {
             scratch_writes: Vec::new(),
             scratch_mmio_reads: Vec::new(),
             chr_scratch: Box::new([0; CHR_8K_BYTES]),
+            prg_ram_absent: false,
         }
     }
 
@@ -1035,6 +1083,7 @@ impl NesCore {
             core::ptr::write(&mut (*ptr).last_cpu_bus_trace, Vec::new());
             core::ptr::write(&mut (*ptr).scratch_writes, Vec::new());
             core::ptr::write(&mut (*ptr).scratch_mmio_reads, Vec::new());
+            core::ptr::write(&mut (*ptr).prg_ram_absent, false);
             // 8 KiB zeroed box via raw allocator (manual layout).
             let chr_size = CHR_8K_BYTES * core::mem::size_of::<u8>();
             let chr_layout =
@@ -1504,8 +1553,14 @@ impl NesCore {
     /// ```
     pub fn load_ines_rom(&mut self, rom_bytes: &[u8]) -> Result<RomLoadInfo, CoreError> {
         let rom = parse_ines(rom_bytes).map_err(CoreError::RomLoadFailed)?;
-        let mapper = self.build_mapper(rom.mapper_id, rom.prg_rom, rom.chr_rom, rom.mirroring)?;
+        let mapper = self.build_mapper(&rom)?;
         self.mapper = Some(mapper);
+        self.prg_ram_absent = rom.prg_ram_bytes == Some(0);
+        if self.prg_ram_absent {
+            for addr in 0x6000..=0x7FFF_u16 {
+                self.cpu.write_byte(addr, Self::open_bus_byte(addr));
+            }
+        }
         self.ppu.load_cartridge(rom.chr_rom, rom.mirroring);
         self.sync_mapper_prg_window();
         self.sync_mapper_chr_window();
@@ -1648,6 +1703,11 @@ impl NesCore {
         // image before the CPU runs again, and nothing reads the image between iterations.
         self.sync_ppu_register_image();
         self.sync_mapper_expansion_image();
+        // The 6502 polls IRQ against the `I` flag as it was before `CLI`,
+        // `SEI` and `PLP` change it (their effect is delayed one instruction);
+        // every other instruction, `RTI` included, polls the updated flag.
+        let opcode = self.cpu.read_byte(self.cpu.pc());
+        let i_before = self.cpu.interrupt_disable();
         let (trace, cpu_cycles) = self
             .cpu
             .step_with_trace_and_cycles()
@@ -1670,7 +1730,12 @@ impl NesCore {
         mmio_reads.clear();
         self.cpu.swap_mmio_reads(&mut mmio_reads);
 
-        self.replay_cpu_bus_side_effects(cpu_cycles, &writes, &mmio_reads);
+        // With `I` set before and after, the poll result cannot matter, so
+        // the hardware runs in one burst; otherwise it stops on the
+        // next-to-last cycle to sample the IRQ line.
+        let irq_may_be_taken = !i_before || matches!(opcode, 0x28 | 0x40 | 0x58 | 0x78);
+        let irq_polled =
+            self.replay_cpu_bus_side_effects(cpu_cycles, &writes, &mmio_reads, irq_may_be_taken);
         self.scratch_writes = writes;
         self.scratch_mmio_reads = mmio_reads;
 
@@ -1682,10 +1747,36 @@ impl NesCore {
         if self.ppu.take_nmi_pending() {
             self.cpu.service_nmi();
             self.advance_hardware_cycles(7);
-        } else if (self.apu.irq_pending() || self.mapper_irq_pending()) && self.cpu.service_irq() {
+        } else if irq_polled && !Self::polled_interrupt_disable(opcode, i_before, &self.cpu) {
+            self.cpu.enter_irq();
             self.advance_hardware_cycles(7);
         }
         Ok(cpu_cycles)
+    }
+
+    /// The `I` flag the 6502 sees when it polls IRQ during the instruction
+    /// `opcode`: the old value for `CLI` (`$58`), `SEI` (`$78`) and `PLP`
+    /// (`$28`), the current one otherwise.
+    fn polled_interrupt_disable(opcode: u8, i_before: bool, cpu: &Cpu) -> bool {
+        match opcode {
+            0x58 | 0x78 | 0x28 => i_before,
+            _ => cpu.interrupt_disable(),
+        }
+    }
+
+    /// Level of the CPU IRQ line (APU frame/DMC or mapper IRQ).
+    fn irq_line(&self) -> bool {
+        self.apu.irq_pending() || self.mapper_irq_pending()
+    }
+
+    /// See [`LoadedMapper::irq_may_rise_within`] and
+    /// [`Apu::irq_may_rise_within`].
+    fn irq_may_rise_within(&self, cycles: u8) -> bool {
+        self.apu.irq_may_rise_within(cycles)
+            || self
+                .mapper
+                .as_ref()
+                .is_some_and(|mapper| mapper.irq_may_rise_within(cycles))
     }
 
     fn step_until_next_scanline(&mut self) -> Result<(), CoreError> {
@@ -1719,24 +1810,41 @@ impl NesCore {
         self.scratch_writes.clear();
     }
 
-    fn build_mapper(
-        &self,
-        mapper_id: u8,
-        prg_rom: &[u8],
-        chr_rom: &[u8],
-        mirroring: NametableMirroring,
-    ) -> Result<LoadedMapper, CoreError> {
+    fn build_mapper(&self, rom: &InesRom<'_>) -> Result<LoadedMapper, CoreError> {
+        let InesRom {
+            mapper_id,
+            prg_rom,
+            chr_rom,
+            mirroring,
+            submapper,
+            ..
+        } = *rom;
+        // Submapper 4 of mapper 4 is the MMC3A-style IRQ ("alternate" in
+        // blargg's mmc3_test_2); no other submapper changes behavior here.
+        if submapper != 0 && !(mapper_id == 4 && submapper == MMC3A_SUBMAPPER) {
+            return Err(CoreError::RomLoadFailed(
+                RomError::UnsupportedNes2Submapper(submapper),
+            ));
+        }
         match mapper_id {
             0 => self.build_nrom(prg_rom),
-            1 => self.build_mmc1(prg_rom),
+            1 => self.build_mmc1(prg_rom, chr_rom, rom.chr_ram_bytes, rom.prg_ram_bytes),
             2 => self.build_uxrom(prg_rom),
             3 => self.build_cnrom(prg_rom, chr_rom),
-            4 => self.build_mmc3(prg_rom, chr_rom, mirroring),
+            4 => self
+                .build_mmc3(prg_rom, chr_rom, mirroring, rom.chr_ram_bytes)
+                .map(|mapper| match mapper {
+                    LoadedMapper::Mmc3(mut mmc3) if submapper == MMC3A_SUBMAPPER => {
+                        mmc3.set_alt_irq(true);
+                        LoadedMapper::Mmc3(mmc3)
+                    }
+                    other => other,
+                }),
             5 => self.build_mmc5(prg_rom, chr_rom, mirroring),
             7 => self.build_axrom(prg_rom),
             9 => self.build_mmc2(prg_rom, chr_rom),
             10 => self.build_mmc4(prg_rom, chr_rom),
-            11 => self.build_color_dreams(prg_rom, chr_rom),
+            11 => self.build_color_dreams(prg_rom, chr_rom, rom.chr_ram_bytes),
             66 => self.build_gxrom(prg_rom, chr_rom),
             69 => self.build_fme7(prg_rom, chr_rom),
             71 => self.build_camerica(prg_rom),
@@ -1745,6 +1853,26 @@ impl NesCore {
                 mapper_id,
             ))),
         }
+    }
+
+    /// [`Self::build_mapper`] from bare parts with an iNES 1.0-style header.
+    #[cfg(test)]
+    fn build_mapper_parts(
+        &self,
+        mapper_id: u8,
+        prg_rom: &[u8],
+        chr_rom: &[u8],
+        mirroring: NametableMirroring,
+    ) -> Result<LoadedMapper, CoreError> {
+        self.build_mapper(&InesRom {
+            mapper_id,
+            prg_rom,
+            chr_rom,
+            mirroring,
+            submapper: 0,
+            prg_ram_bytes: None,
+            chr_ram_bytes: None,
+        })
     }
 
     fn build_nrom(&self, prg_rom: &[u8]) -> Result<LoadedMapper, CoreError> {
@@ -1767,13 +1895,24 @@ impl NesCore {
         Ok(LoadedMapper::Uxrom(Uxrom::from_prg_rom(prg_rom.to_vec())))
     }
 
-    fn build_mmc1(&self, prg_rom: &[u8]) -> Result<LoadedMapper, CoreError> {
+    fn build_mmc1(
+        &self,
+        prg_rom: &[u8],
+        chr_rom: &[u8],
+        chr_ram_bytes: Option<usize>,
+        prg_ram_bytes: Option<usize>,
+    ) -> Result<LoadedMapper, CoreError> {
         if prg_rom.len() < PRG_32K_BYTES || !prg_rom.len().is_multiple_of(PRG_BANK_BYTES) {
             return Err(CoreError::RomLoadFailed(RomError::UnsupportedPrgLayout(
                 prg_rom.len(),
             )));
         }
-        Ok(LoadedMapper::Mmc1(Mmc1::from_prg_rom(prg_rom.to_vec(), 1)))
+        Ok(LoadedMapper::Mmc1(Mmc1::from_prg_chr(
+            prg_rom.to_vec(),
+            chr_rom.to_vec(),
+            chr_ram_bytes.unwrap_or(CHR_8K_BYTES),
+            prg_ram_bytes.unwrap_or(PRG_RAM_DEFAULT_BYTES),
+        )))
     }
 
     fn build_axrom(&self, prg_rom: &[u8]) -> Result<LoadedMapper, CoreError> {
@@ -1826,6 +1965,7 @@ impl NesCore {
         &self,
         prg_rom: &[u8],
         chr_rom: &[u8],
+        chr_ram_bytes: Option<usize>,
     ) -> Result<LoadedMapper, CoreError> {
         if prg_rom.len() < PRG_32K_BYTES || !prg_rom.len().is_multiple_of(PRG_32K_BYTES) {
             return Err(CoreError::RomLoadFailed(RomError::UnsupportedPrgLayout(
@@ -1837,9 +1977,10 @@ impl NesCore {
                 chr_rom.len(),
             )));
         }
-        Ok(LoadedMapper::ColorDreams(ColorDreams::from_prg_chr(
+        Ok(LoadedMapper::ColorDreams(ColorDreams::with_chr_ram_bytes(
             prg_rom.to_vec(),
             chr_rom.to_vec(),
+            chr_ram_bytes.unwrap_or(CHR_8K_BYTES),
         )))
     }
 
@@ -1932,8 +2073,8 @@ impl NesCore {
         chr_rom: &[u8],
         mirroring: NametableMirroring,
     ) -> Result<LoadedMapper, CoreError> {
-        // MMC5 PRG is banked in 8KB units; require at least 32KB.
-        if prg_rom.len() < PRG_32K_BYTES || !prg_rom.len().is_multiple_of(PRG_8K_BYTES) {
+        // MMC5 PRG is banked in 8KB units.
+        if prg_rom.is_empty() || !prg_rom.len().is_multiple_of(PRG_8K_BYTES) {
             return Err(CoreError::RomLoadFailed(RomError::UnsupportedPrgLayout(
                 prg_rom.len(),
             )));
@@ -1956,6 +2097,7 @@ impl NesCore {
         prg_rom: &[u8],
         chr_rom: &[u8],
         mirroring: NametableMirroring,
+        chr_ram_bytes: Option<usize>,
     ) -> Result<LoadedMapper, CoreError> {
         if prg_rom.len() < PRG_32K_BYTES || !prg_rom.len().is_multiple_of(PRG_8K_BYTES) {
             return Err(CoreError::RomLoadFailed(RomError::UnsupportedPrgLayout(
@@ -1967,10 +2109,11 @@ impl NesCore {
                 chr_rom.len(),
             )));
         }
-        Ok(LoadedMapper::Mmc3(Mmc3::from_prg_chr(
+        Ok(LoadedMapper::Mmc3(Mmc3::with_chr_ram_bytes(
             prg_rom.to_vec(),
             chr_rom.to_vec(),
             mirroring,
+            chr_ram_bytes.unwrap_or(CHR_8K_BYTES),
         )))
     }
 
@@ -2001,7 +2144,16 @@ impl NesCore {
         self.sync_mapper_prg_ram_window();
     }
 
+    /// What an open-bus read of `addr` returns: the last byte on the data
+    /// bus, which for an absolute-mode read is the address high byte.
+    const fn open_bus_byte(addr: u16) -> u8 {
+        (addr >> 8) as u8
+    }
+
     fn sync_mapper_prg_ram_window(&mut self) {
+        if self.prg_ram_absent {
+            return;
+        }
         let Some(mapper) = self.mapper.as_ref() else {
             return;
         };
@@ -2120,8 +2272,10 @@ impl NesCore {
         let bg_active = mapper
             .fill_chr_bg_window(&mut self.chr_scratch)
             .unwrap_or(false);
+        let ppudata_bg = bg_active && mapper.ppudata_uses_bg_set();
         self.ppu
             .set_bg_chr_window(bg_active.then(|| &self.chr_scratch[..]));
+        self.ppu.set_ppudata_uses_bg_chr(ppudata_bg);
     }
 
     fn sync_mapper_mirroring(&mut self) {
@@ -2134,16 +2288,35 @@ impl NesCore {
         self.ppu.set_mirroring(mirroring);
     }
 
+    /// Runs the instruction's `cpu_cycles` of hardware time with its bus side
+    /// effects on their cycles, and returns the IRQ line level the 6502 polls:
+    /// at the end of the instruction's next-to-last cycle, before the last
+    /// cycle's bus access. With `poll_irq` false (the IRQ cannot be taken)
+    /// it skips the poll and returns `false`.
     fn replay_cpu_bus_side_effects(
         &mut self,
         cpu_cycles: u8,
         writes: &[CpuWrite],
         mmio_reads: &[CpuMmioRead],
-    ) {
+        poll_irq: bool,
+    ) -> bool {
         if writes.is_empty() && mmio_reads.is_empty() {
-            self.advance_hardware_cycles(u64::from(cpu_cycles));
-            return;
+            // With no bus access in this instruction nothing can clear an
+            // IRQ source (they are all acknowledged by register accesses),
+            // so a line that is already high stays high, and a low line only
+            // needs the sample split when a source could rise this soon.
+            if !poll_irq || self.irq_line() || !self.irq_may_rise_within(cpu_cycles) {
+                let irq = poll_irq && self.irq_line();
+                self.advance_hardware_cycles(u64::from(cpu_cycles));
+                return irq;
+            }
+            let before_last = u64::from(cpu_cycles.saturating_sub(1));
+            self.advance_hardware_cycles(before_last);
+            let irq = self.irq_line();
+            self.advance_hardware_cycles(u64::from(cpu_cycles) - before_last);
+            return irq;
         }
+        let mut irq = false;
 
         let mut write_index = 0usize;
         let mut read_index = 0usize;
@@ -2153,6 +2326,11 @@ impl NesCore {
         let mut pending_cycles = 0_u64;
 
         for cycle in 1..=cpu_cycles {
+            if poll_irq && cycle == cpu_cycles {
+                self.advance_hardware_cycles(pending_cycles);
+                pending_cycles = 0;
+                irq = self.irq_line();
+            }
             let read_due =
                 read_index < mmio_reads.len() && mmio_reads[read_index].bus_cycle == cycle;
             let write_due = write_index < writes.len() && writes[write_index].bus_cycle == cycle;
@@ -2185,6 +2363,7 @@ impl NesCore {
             self.apply_cpu_write_side_effect(write.addr, write.value);
             write_index += 1;
         }
+        irq
     }
 
     fn apply_cpu_write_side_effect(&mut self, addr: u16, value: u8) {
@@ -2208,7 +2387,11 @@ impl NesCore {
         // RAM ignore the write and re-materialize nothing, so the flat image
         // keeps the written byte exactly as before.
         let prg_ram_write_needed = if (0x6000..=0x7FFF).contains(&addr) {
-            if let Some(mapper) = self.mapper.as_mut() {
+            if self.prg_ram_absent {
+                // No chip answers: the CPU's write into its flat image is lost.
+                self.cpu.write_byte(addr, Self::open_bus_byte(addr));
+                false
+            } else if let Some(mapper) = self.mapper.as_mut() {
                 mapper.write_prg_ram(addr, value);
                 true
             } else {
@@ -2230,8 +2413,11 @@ impl NesCore {
         };
 
         let ppu_changed = if (0x2000..=0x3FFF).contains(&addr) {
-            self.ppu
-                .write_register(normalize_ppu_register_addr(addr), value);
+            let register = normalize_ppu_register_addr(addr);
+            self.ppu.write_register(register, value);
+            if matches!(register, 0x2006 | 0x2007) {
+                self.notify_mapper_ppu_bus_addr();
+            }
             true
         } else {
             false
@@ -2365,7 +2551,20 @@ impl NesCore {
         match addr {
             0x2002 => self.ppu.on_status_read(),
             0x2007 => {
+                let read_addr = self.ppu.vram_addr() & 0x3FFF;
                 let _ = self.ppu.consume_data_read();
+                self.notify_mapper_ppu_bus_addr();
+                // A CPU read of pattern memory is a PPU bus read like a
+                // rendering fetch, so it trips the MMC2/MMC4 tile latch too
+                // (after the read, which still sees the old bank).
+                if read_addr < 0x2000
+                    && self
+                        .mapper
+                        .as_mut()
+                        .is_some_and(|mapper| mapper.notify_ppu_chr_fetch(read_addr))
+                {
+                    self.sync_mapper_chr_window();
+                }
             }
             0x4015 => {
                 let _ = self.apu.read_status();
@@ -2503,6 +2702,14 @@ impl NesCore {
         }
         if changed {
             self.sync_mapper_chr_window();
+        }
+    }
+
+    /// Forwards the PPU's VRAM address after a CPU `$2006`/`$2007` access.
+    fn notify_mapper_ppu_bus_addr(&mut self) {
+        let addr = self.ppu.vram_addr();
+        if let Some(mapper) = self.mapper.as_mut() {
+            mapper.set_ppu_bus_addr(addr);
         }
     }
 
@@ -2766,6 +2973,66 @@ mod tests {
         let mut mapper = LoadedMapper::Nrom(nrom);
         // This should not panic
         mapper.on_ppu_dot(0, 0, true, 0x08);
+    }
+
+    /// An MMC3 ROM running `program` at `$8000` (IRQ handler at `$9000`)
+    /// with the mapper IRQ already asserted.
+    fn core_with_pending_irq(program: &[u8]) -> NesCore {
+        let mut rom = vec![
+            0x4E, 0x45, 0x53, 0x1A, 2, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut prg = vec![0xEA_u8; 32 * 1024]; // NOP sled
+        prg[..program.len()].copy_from_slice(program);
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]); // reset
+        prg[0x7FFE..0x8000].copy_from_slice(&[0x00, 0x90]); // IRQ/BRK
+        rom.extend_from_slice(&prg);
+        let mut core = NesCore::new();
+        core.load_ines_rom(&rom).expect("ROM loads");
+        let Some(LoadedMapper::Mmc3(mmc3)) = core.mapper.as_mut() else {
+            panic!("MMC3 expected");
+        };
+        mmc3.write_prg(0xC000, 0); // latch 0: IRQ on the next clock
+        mmc3.write_prg(0xE001, 0);
+        for dot in 0..=340 {
+            mmc3.on_ppu_dot(0, dot, true, 0x08);
+        }
+        assert!(mmc3.irq_pending());
+        core
+    }
+
+    #[test]
+    fn cli_delays_a_pending_irq_by_one_instruction() {
+        let mut core = core_with_pending_irq(&[0x58, 0xEA]); // CLI; NOP
+        core.execute(Command::StepCpu).expect("CLI");
+        assert_eq!(core.cpu_pc(), 0x8001, "no IRQ right after CLI");
+        core.execute(Command::StepCpu).expect("NOP");
+        assert_eq!(core.cpu_pc(), 0x9000, "IRQ after the next instruction");
+    }
+
+    #[test]
+    fn irq_polled_during_sei_is_still_taken() {
+        let mut core = core_with_pending_irq(&[0x58, 0x78]); // CLI; SEI
+        core.execute(Command::StepCpu).expect("CLI");
+        core.execute(Command::StepCpu).expect("SEI");
+        assert_eq!(core.cpu_pc(), 0x9000);
+    }
+
+    #[test]
+    fn nes2_board_without_work_ram_reads_open_bus() {
+        // NES 2.0 NROM, PRG-RAM size 0.
+        let mut rom = vec![
+            0x4E, 0x45, 0x53, 0x1A, 2, 1, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut prg = vec![0xEA_u8; 32 * 1024];
+        prg[..5].copy_from_slice(&[0xA9, 0x42, 0x8D, 0x00, 0x60]); // LDA #$42; STA $6000
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        rom.extend_from_slice(&prg);
+        rom.extend_from_slice(&[0; 8 * 1024]);
+        let mut core = NesCore::new();
+        core.load_ines_rom(&rom).expect("ROM loads");
+        core.execute(Command::StepCpu).expect("LDA");
+        core.execute(Command::StepCpu).expect("STA");
+        assert_eq!(core.read_memory(0x6000), 0x60, "write lost, open bus");
     }
 
     #[test]
@@ -3039,7 +3306,7 @@ mod tests_rom_loader_internal {
         let core = NesCore::new();
         assert!(core.build_gxrom(&[0; 10], &[0; 10]).is_err());
         assert!(
-            core.build_mmc3(&[0; 10], &[0; 10], NametableMirroring::Vertical)
+            core.build_mmc3(&[0; 10], &[0; 10], NametableMirroring::Vertical, None)
                 .is_err()
         );
     }
@@ -3050,7 +3317,7 @@ mod tests_rom_loader_internal {
 
         // NROM
         let err = core
-            .build_mapper(0, &[0; 48 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(0, &[0; 48 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3059,7 +3326,7 @@ mod tests_rom_loader_internal {
 
         // MMC1
         let err = core
-            .build_mapper(1, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(1, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3068,7 +3335,7 @@ mod tests_rom_loader_internal {
 
         // UXROM
         let err = core
-            .build_mapper(2, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(2, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3077,7 +3344,7 @@ mod tests_rom_loader_internal {
 
         // CNROM
         let err = core
-            .build_mapper(3, &[0; 48 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(3, &[0; 48 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3085,7 +3352,7 @@ mod tests_rom_loader_internal {
         ));
 
         let err = core
-            .build_mapper(
+            .build_mapper_parts(
                 3,
                 &[0; 16 * 1024],
                 &[0; 10 * 1024],
@@ -3099,7 +3366,7 @@ mod tests_rom_loader_internal {
 
         // MMC3
         let err = core
-            .build_mapper(4, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(4, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3107,7 +3374,7 @@ mod tests_rom_loader_internal {
         ));
 
         let err = core
-            .build_mapper(
+            .build_mapper_parts(
                 4,
                 &[0; 32 * 1024],
                 &[0; 10 * 1024],
@@ -3121,7 +3388,7 @@ mod tests_rom_loader_internal {
 
         // AXROM
         let err = core
-            .build_mapper(7, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(7, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3130,7 +3397,7 @@ mod tests_rom_loader_internal {
 
         // GXROM
         let err = core
-            .build_mapper(66, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(66, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3138,7 +3405,7 @@ mod tests_rom_loader_internal {
         ));
 
         let err = core
-            .build_mapper(
+            .build_mapper_parts(
                 66,
                 &[0; 32 * 1024],
                 &[0; 10 * 1024],
@@ -3152,7 +3419,7 @@ mod tests_rom_loader_internal {
 
         // Unsupported Mapper
         let err = core
-            .build_mapper(99, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
+            .build_mapper_parts(99, &[0; 16 * 1024], &[], NametableMirroring::Horizontal)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3167,54 +3434,63 @@ mod tests_rom_loader_internal {
 
         // Mapper 11 (Color Dreams): PRG must be a positive multiple of 32KB;
         // CHR (when present) a multiple of 8KB.
-        assert!(core.build_mapper(11, &[0; 16 * 1024], &[], mirror).is_err());
         assert!(
-            core.build_mapper(11, &[0; 32 * 1024], &[0; 10 * 1024], mirror)
+            core.build_mapper_parts(11, &[0; 16 * 1024], &[], mirror)
+                .is_err()
+        );
+        assert!(
+            core.build_mapper_parts(11, &[0; 32 * 1024], &[0; 10 * 1024], mirror)
                 .is_err()
         );
 
         // Mapper 71 (Camerica): PRG at least 32KB and a multiple of 16KB.
-        assert!(core.build_mapper(71, &[0; 8 * 1024], &[], mirror).is_err());
+        assert!(
+            core.build_mapper_parts(71, &[0; 8 * 1024], &[], mirror)
+                .is_err()
+        );
 
         // Mapper 206 (Namco-108): PRG >= 32KB, multiple of 8KB; CHR required and
         // a multiple of 8KB.
         assert!(
-            core.build_mapper(206, &[0; 16 * 1024], &[0; 8 * 1024], mirror)
+            core.build_mapper_parts(206, &[0; 16 * 1024], &[0; 8 * 1024], mirror)
                 .is_err()
         );
         assert!(
-            core.build_mapper(206, &[0; 32 * 1024], &[], mirror)
+            core.build_mapper_parts(206, &[0; 32 * 1024], &[], mirror)
                 .is_err()
         );
         assert!(
-            core.build_mapper(206, &[0; 32 * 1024], &[0; 10 * 1024], mirror)
+            core.build_mapper_parts(206, &[0; 32 * 1024], &[0; 10 * 1024], mirror)
                 .is_err()
         );
 
         // Mapper 69 (FME-7): PRG >= 16KB, multiple of 8KB; CHR multiple of 8KB.
-        assert!(core.build_mapper(69, &[0; 8 * 1024], &[], mirror).is_err());
         assert!(
-            core.build_mapper(69, &[0; 16 * 1024], &[0; 10 * 1024], mirror)
+            core.build_mapper_parts(69, &[0; 8 * 1024], &[], mirror)
+                .is_err()
+        );
+        assert!(
+            core.build_mapper_parts(69, &[0; 16 * 1024], &[0; 10 * 1024], mirror)
                 .is_err()
         );
 
         // Mapper 9 (MMC2): PRG >= 32KB, multiple of 8KB; CHR >= 8KB, multiple of 4KB.
         assert!(
-            core.build_mapper(9, &[0; 16 * 1024], &[0; 8 * 1024], mirror)
+            core.build_mapper_parts(9, &[0; 16 * 1024], &[0; 8 * 1024], mirror)
                 .is_err()
         );
         assert!(
-            core.build_mapper(9, &[0; 32 * 1024], &[0; 4 * 1024], mirror)
+            core.build_mapper_parts(9, &[0; 32 * 1024], &[0; 4 * 1024], mirror)
                 .is_err()
         );
 
         // Mapper 10 (MMC4): PRG >= 32KB, multiple of 16KB; CHR >= 8KB, multiple of 4KB.
         assert!(
-            core.build_mapper(10, &[0; 16 * 1024], &[0; 8 * 1024], mirror)
+            core.build_mapper_parts(10, &[0; 16 * 1024], &[0; 8 * 1024], mirror)
                 .is_err()
         );
         assert!(
-            core.build_mapper(10, &[0; 32 * 1024], &[0; 4 * 1024], mirror)
+            core.build_mapper_parts(10, &[0; 32 * 1024], &[0; 4 * 1024], mirror)
                 .is_err()
         );
     }

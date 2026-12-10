@@ -136,6 +136,10 @@ pub struct Mmc5 {
     /// Set when `sprite_8x16` changes so the core re-pushes the background CHR
     /// window to the PPU. Transient; not snapshotted.
     chr_bg_dirty: bool,
+    /// The last CHR register write went to the "B" set (`$5128-$512B`). In
+    /// 8x16-sprite mode, PPUDATA (`$2007`) uses the last-written set.
+    #[serde(default)]
+    chr_last_write_b: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +166,7 @@ pub(crate) struct Mmc5State {
     pub split_regs: [u8; 3],
     pub prg_ram: Vec<u8>,
     pub exram: Vec<u8>,
+    pub chr_last_write_b: bool,
 }
 
 impl Mmc5 {
@@ -196,13 +201,15 @@ impl Mmc5 {
         chr_rom: Vec<u8>,
         mirroring: NametableMirroring,
     ) -> Self {
-        let min_prg_bytes = 4 * PRG_BANK_8K;
-        if prg_rom.len() < min_prg_bytes {
-            prg_rom.resize(min_prg_bytes, 0);
-        }
         let prg_remainder = prg_rom.len() % PRG_BANK_8K;
-        if prg_remainder != 0 {
+        if prg_rom.is_empty() || prg_remainder != 0 {
             prg_rom.resize(prg_rom.len() + (PRG_BANK_8K - prg_remainder), 0);
+        }
+        // Smaller ROMs answer every bank number modulo their size (the upper
+        // address lines are unconnected), so repeat them up to 32 KiB.
+        let min_prg_bytes = 4 * PRG_BANK_8K;
+        while prg_rom.len() < min_prg_bytes {
+            prg_rom.extend_from_within(..);
         }
 
         let (mut chr_data, chr_writable) = if chr_rom.is_empty() {
@@ -268,6 +275,7 @@ impl Mmc5 {
             rendering_active: false,
             sprite_8x16: false,
             chr_bg_dirty: false,
+            chr_last_write_b: false,
         }
     }
 
@@ -309,6 +317,7 @@ impl Mmc5 {
             split_regs: self.split_regs,
             prg_ram: self.prg_ram.clone(),
             exram: self.exram.clone(),
+            chr_last_write_b: self.chr_last_write_b,
         }
     }
 
@@ -333,6 +342,7 @@ impl Mmc5 {
         self.irq_pending = state.irq_pending;
         self.audio_regs = state.audio_regs;
         self.split_regs = state.split_regs;
+        self.chr_last_write_b = state.chr_last_write_b;
         if state.prg_ram.len() == self.prg_ram.len() {
             self.prg_ram.copy_from_slice(&state.prg_ram);
         } else {
@@ -497,8 +507,14 @@ impl Mmc5 {
             0x5107 => self.fill_attr = value & 0x03,
             0x5113 => self.prg_ram_bank = value & 0x7F,
             0x5114..=0x5117 => self.prg_reg[usize::from(addr - 0x5114)] = value,
-            0x5120..=0x5127 => self.chr_a[usize::from(addr - 0x5120)] = value,
-            0x5128..=0x512B => self.chr_b[usize::from(addr - 0x5128)] = value,
+            0x5120..=0x5127 => {
+                self.chr_a[usize::from(addr - 0x5120)] = value;
+                self.chr_last_write_b = false;
+            }
+            0x5128..=0x512B => {
+                self.chr_b[usize::from(addr - 0x5128)] = value;
+                self.chr_last_write_b = true;
+            }
             0x5130 => self.chr_upper = value & 0x03,
             0x5200..=0x5202 => self.split_regs[usize::from(addr - 0x5200)] = value,
             0x5203 => self.irq_scanline = value,
@@ -625,6 +641,13 @@ impl Mmc5 {
     /// Consumes the "background CHR window changed" flag (set when the 8x16-sprite
     /// mode latch flips). The core polls this per PPU dot to know when to re-push
     /// the background window to the PPU.
+    /// Whether PPUDATA (`$2007`) pattern accesses go through the "B" set:
+    /// in 8x16-sprite mode the last-written register set serves PPUDATA.
+    #[must_use]
+    pub fn ppudata_uses_bg_set(&self) -> bool {
+        self.sprite_8x16 && self.chr_last_write_b
+    }
+
     pub fn take_chr_bg_dirty(&mut self) -> bool {
         core::mem::take(&mut self.chr_bg_dirty)
     }
@@ -762,6 +785,17 @@ impl Mmc5 {
     #[must_use]
     pub fn irq_pending(&self) -> bool {
         self.irq_pending && self.irq_enabled
+    }
+
+    /// Whether the scanline IRQ could fire at the next scanline start without
+    /// a register access. Entering a frame resets the counter to 0, which
+    /// never matches a non-zero target, so only an in-frame counter one line
+    /// short of the target can fire.
+    #[must_use]
+    pub fn irq_may_rise_soon(&self) -> bool {
+        self.irq_enabled
+            && self.in_frame
+            && self.scanline_counter.wrapping_add(1) == u16::from(self.irq_scanline)
     }
 
     /// [`Self::on_ppu_dot`] for each of dots `first..=last` of one scanline.
@@ -1273,5 +1307,27 @@ mod tests {
         assert_eq!(m.audio_regs[0x15], 0x34);
         assert_eq!(m.split_regs[0], 0x80);
         assert_eq!(m.split_regs[2], 0x10);
+    }
+
+    /// Soundness of the core's poll-split gate: the scanline IRQ only fires
+    /// on a line for which `irq_may_rise_soon` said yes just before it.
+    #[test]
+    fn mmc5_irq_may_rise_soon_predicts_the_firing_line() {
+        let mut m = Mmc5::new(8, 8);
+        m.write_expansion(0x5203, 5);
+        m.write_expansion(0x5204, 0x80);
+        let mut predicted = 0;
+        for scanline in 0..VISIBLE_SCANLINES {
+            let may = m.irq_may_rise_soon();
+            predicted += usize::from(may);
+            let before = m.irq_pending();
+            run_scanline(&mut m, scanline, true);
+            if !may {
+                assert_eq!(m.irq_pending(), before, "line {scanline}");
+            } else {
+                assert!(m.irq_pending(), "line {scanline}");
+            }
+        }
+        assert_eq!(predicted, 1);
     }
 }
