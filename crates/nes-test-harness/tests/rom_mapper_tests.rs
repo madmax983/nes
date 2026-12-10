@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 
 use nes_core::{Button, Command, NesCore};
+use nes_test_harness::blargg::{assert_blargg_passes, run_blargg};
 use nes_test_harness::holy_mapperel::{self, BOARDS, Report};
 
 fn rom_dir() -> PathBuf {
@@ -35,42 +36,7 @@ fn step_frames(core: &mut NesCore, frames: u32) {
     }
 }
 
-// --- blargg $6000 protocol ---------------------------------------------------
-
-/// Frames a blargg test may take before it is called hung.
-const BLARGG_MAX_FRAMES: u32 = 1_200;
-
-/// Runs a blargg-shell ROM until it reports a result at `$6000` and returns
-/// `(status, text)`: status 0 is a pass, anything else the failing case.
-fn run_blargg(rom: &[u8]) -> (u8, String) {
-    let mut core = boot(rom);
-    for _ in 0..BLARGG_MAX_FRAMES {
-        core.execute(Command::StepFrame).expect("frame should step");
-        let signature = [0x6001, 0x6002, 0x6003].map(|addr| core.read_memory(addr));
-        let status = core.read_memory(0x6000);
-        if signature == [0xDE, 0xB0, 0x61] && status < 0x80 {
-            return (status, blargg_text(&core));
-        }
-    }
-    panic!(
-        "no result after {BLARGG_MAX_FRAMES} frames; status {:#04X}, text: {}",
-        core.read_memory(0x6000),
-        blargg_text(&core)
-    );
-}
-
-fn blargg_text(core: &NesCore) -> String {
-    let bytes: Vec<u8> = (0x6004_u16..0x7000)
-        .map(|addr| core.read_memory(addr))
-        .take_while(|&byte| byte != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).trim().to_owned()
-}
-
-fn assert_blargg_passes(name: &str, rom: &[u8]) {
-    let (status, text) = run_blargg(rom);
-    assert_eq!(status, 0, "{name} failed (code {status}): {text}");
-}
+// --- blargg mmc3_test_2 -----------------------------------------------------
 
 fn mmc3_test_2(name: &str) -> Vec<u8> {
     read_rom(&format!("blargg_mmc3_test_2/{name}.nes"))
@@ -91,9 +57,9 @@ fn mmc3_test_2_a12_clocking() {
     assert_blargg_passes("3-A12_clocking", &mmc3_test_2("3-A12_clocking"));
 }
 
+/// IRQ timing to the PPU dot, measured from `$2002` reads: needs
+/// cycle-exact `$2002` reads and the 6502's interrupt poll point (#1531).
 #[test]
-#[ignore = "needs CPU reads of $2002 timed to the PPU dot, not to the instruction \
-            start; the same gap fails blargg ppu_vbl_nmi 02, 04-08 and 10 (issue #1531, roms/mapper-tests/README.md)"]
 fn mmc3_test_2_scanline_timing() {
     assert_blargg_passes("4-scanline_timing", &mmc3_test_2("4-scanline_timing"));
 }

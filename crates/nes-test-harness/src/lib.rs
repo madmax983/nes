@@ -25,6 +25,8 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
 
+/// Runner for blargg's `$6000`-protocol test ROMs.
+pub mod blargg;
 pub mod holy_mapperel;
 mod homebrew;
 mod mapper_irq_stress;

@@ -106,6 +106,33 @@ pub struct CpuMmioRead {
     pub addr: u16,
     /// 1-based CPU bus cycle within the instruction when the read occurred.
     pub bus_cycle: u8,
+    /// Value the CPU latched for this read.
+    pub value: u8,
+}
+
+/// Highest bus cycle a read override can name: the longest 6502
+/// instruction (read-modify-write with indirect indexing) takes 8 cycles.
+pub const MAX_READ_OVERRIDE_CYCLE: u8 = 8;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Values that MMIO reads on given bus cycles of the next instruction return
+/// instead of the memory image, so the outer core can re-run an instruction
+/// with a register value sampled on the exact cycle of the read.
+struct ReadOverrides {
+    /// Bit `c` set: `values[c]` answers the MMIO read on bus cycle `c`.
+    mask: u16,
+    values: [u8; MAX_READ_OVERRIDE_CYCLE as usize + 1],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// CPU registers without the memory image, for re-running one instruction.
+pub struct CpuRegisters {
+    pc: u16,
+    a: u8,
+    x: u8,
+    y: u8,
+    sp: u8,
+    status: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +186,8 @@ pub struct Cpu {
     mmio_reads: RefCell<Vec<CpuMmioRead>>,
     bus_trace: RefCell<Vec<CpuBusAccess>>,
     bus_cycle: Cell<u8>,
+    /// See [`Cpu::set_read_override`].
+    read_overrides: Cell<ReadOverrides>,
     /// When `false`, skips bus-trace recording and trace-string formatting.
     /// Set to `false` for throughput-critical paths (AI training, rewind, netplay).
     trace_enabled: bool,
@@ -189,6 +218,7 @@ impl Cpu {
             mmio_reads: RefCell::new(Vec::new()),
             bus_trace: RefCell::new(Vec::new()),
             bus_cycle: Cell::new(0),
+            read_overrides: Cell::new(ReadOverrides::default()),
             trace_enabled: cfg!(debug_assertions),
         }
     }
@@ -307,6 +337,51 @@ impl Cpu {
         self.mmio_reads.borrow_mut().clear();
         self.bus_trace.borrow_mut().clear();
         self.bus_cycle.set(0);
+        self.clear_read_overrides();
+    }
+
+    /// Captures the registers (not memory), for [`Self::restore_registers`].
+    #[must_use]
+    pub const fn registers(&self) -> CpuRegisters {
+        CpuRegisters {
+            pc: self.pc,
+            a: self.a,
+            x: self.x,
+            y: self.y,
+            sp: self.sp,
+            status: self.status.bits(),
+        }
+    }
+
+    /// Puts back registers captured by [`Self::registers`], so the outer core
+    /// can run the same instruction again (with a read override).
+    pub const fn restore_registers(&mut self, registers: CpuRegisters) {
+        self.pc = registers.pc;
+        self.a = registers.a;
+        self.x = registers.x;
+        self.y = registers.y;
+        self.sp = registers.sp;
+        self.status = Status::with_bits(registers.status);
+    }
+
+    /// Makes the MMIO read (`$2002`, `$2007`, `$4015-$4017`, `$5204`) on bus
+    /// cycle `bus_cycle` of following instructions return `value` instead of
+    /// the memory image, until [`Self::clear_read_overrides`].
+    ///
+    /// Cycles above [`MAX_READ_OVERRIDE_CYCLE`] are ignored: no instruction
+    /// reads that late.
+    pub fn set_read_override(&mut self, bus_cycle: u8, value: u8) {
+        if bus_cycle > MAX_READ_OVERRIDE_CYCLE {
+            return;
+        }
+        let overrides = self.read_overrides.get_mut();
+        overrides.mask |= 1 << bus_cycle;
+        overrides.values[usize::from(bus_cycle)] = value;
+    }
+
+    /// Drops every override set by [`Self::set_read_override`].
+    pub fn clear_read_overrides(&mut self) {
+        *self.read_overrides.get_mut() = ReadOverrides::default();
     }
 
     /// Resets CPU registers and clears transient trace buffers.
@@ -331,6 +406,7 @@ impl Cpu {
         self.mmio_reads.borrow_mut().clear();
         self.bus_trace.borrow_mut().clear();
         self.bus_cycle.set(0);
+        self.clear_read_overrides();
     }
 
     /// Copies raw bytes into CPU memory image at `start`.
@@ -2435,23 +2511,34 @@ impl Cpu {
 
     fn read(&self, addr: u16) -> u8 {
         let resolved = normalize_cpu_addr(addr);
-        let value = self.memory[resolved as usize];
-        let bus_cycle = self.observe_bus_access(resolved, value, CpuBusAccessKind::Read);
         // Track MMIO reads unconditionally so apply_cpu_reads can fire side-effects
         // ($2002 VBlank clear, $2007 PPU data, $4015 APU status, $4016/$4017 controllers)
         // regardless of trace_enabled.
-        match resolved {
-            // $5204 is the MMC5 scanline-IRQ status register; reading it clears
-            // the pending flag (handled in apply_cpu_read_side_effect). Harmless
-            // to record for other mappers, which ignore the side effect.
-            0x2002 | 0x2007 | 0x4015 | 0x4016 | 0x4017 | 0x5204 => {
-                self.mmio_reads.borrow_mut().push(CpuMmioRead {
-                    addr: resolved,
-                    bus_cycle,
-                });
-            }
-            _ => {}
+        // $5204 is the MMC5 scanline-IRQ status register; reading it clears
+        // the pending flag (handled in apply_cpu_read_side_effect). Harmless
+        // to record for other mappers, which ignore the side effect.
+        if !matches!(
+            resolved,
+            0x2002 | 0x2007 | 0x4015 | 0x4016 | 0x4017 | 0x5204
+        ) {
+            let value = self.memory[resolved as usize];
+            let _ = self.observe_bus_access(resolved, value, CpuBusAccessKind::Read);
+            return value;
         }
+        let next_cycle = self.bus_cycle.get().saturating_add(1);
+        let overrides = self.read_overrides.get();
+        let value =
+            if next_cycle <= MAX_READ_OVERRIDE_CYCLE && overrides.mask & (1 << next_cycle) != 0 {
+                overrides.values[usize::from(next_cycle)]
+            } else {
+                self.memory[resolved as usize]
+            };
+        let bus_cycle = self.observe_bus_access(resolved, value, CpuBusAccessKind::Read);
+        self.mmio_reads.borrow_mut().push(CpuMmioRead {
+            addr: resolved,
+            bus_cycle,
+            value,
+        });
         value
     }
 
@@ -2962,6 +3049,79 @@ mod tests {
         assert_eq!(cpu.memory[0x0000], 0xAB);
         assert_eq!(cpu.memory[0x00FF], 0xCD);
         assert_eq!(cpu.memory[0x07FF], 0xEF);
+    }
+
+    fn mmio_reads(cpu: &mut Cpu) -> Vec<CpuMmioRead> {
+        let mut reads = Vec::new();
+        cpu.swap_mmio_reads(&mut reads);
+        reads
+    }
+
+    #[test]
+    fn read_override_answers_the_mmio_read_on_its_cycle() {
+        let mut cpu = Cpu::new(0xC000);
+        cpu.load_bytes(0xC000, &[0xAD, 0x02, 0x20]); // LDA $2002
+        cpu.set_read_override(4, 0x80);
+        cpu.step_with_trace_and_cycles().expect("LDA");
+        assert_eq!(cpu.a(), 0x80);
+        assert_eq!(
+            mmio_reads(&mut cpu),
+            [CpuMmioRead {
+                addr: 0x2002,
+                bus_cycle: 4,
+                value: 0x80
+            }]
+        );
+    }
+
+    #[test]
+    fn read_override_on_another_cycle_leaves_the_image_value() {
+        let mut cpu = Cpu::new(0xC000);
+        cpu.load_bytes(0xC000, &[0xAD, 0x02, 0x20]);
+        cpu.write_byte(0x2002, 0x40);
+        cpu.set_read_override(3, 0x80);
+        cpu.set_read_override(MAX_READ_OVERRIDE_CYCLE + 1, 0x80); // ignored
+        cpu.step_with_trace_and_cycles().expect("LDA");
+        assert_eq!(cpu.a(), 0x40);
+        assert_eq!(mmio_reads(&mut cpu)[0].value, 0x40);
+    }
+
+    #[test]
+    fn rerun_with_restored_registers_and_override_matches_a_direct_run() {
+        // INC $2002 reads on cycle 4 and writes back on 5 and 6.
+        let program = [0xEE, 0x02, 0x20];
+        let mut cpu = Cpu::new(0xC000);
+        cpu.load_bytes(0xC000, &program);
+        let registers = cpu.registers();
+        cpu.step_with_trace_and_cycles().expect("first run");
+        cpu.restore_registers(registers);
+        cpu.set_read_override(4, 0x7F);
+        let (_, cycles) = cpu.step_with_trace_and_cycles().expect("re-run");
+        cpu.clear_read_overrides();
+        let mut writes = Vec::new();
+        cpu.swap_writes(&mut writes);
+
+        let mut direct = Cpu::new(0xC000);
+        direct.load_bytes(0xC000, &program);
+        direct.write_byte(0x2002, 0x7F);
+        let (_, direct_cycles) = direct.step_with_trace_and_cycles().expect("direct");
+        let mut direct_writes = Vec::new();
+        direct.swap_writes(&mut direct_writes);
+
+        assert_eq!(cycles, direct_cycles);
+        assert_eq!(cpu.registers(), direct.registers());
+        assert_eq!(writes, direct_writes);
+        assert_eq!(writes.last().map(|write| write.value), Some(0x80));
+    }
+
+    #[test]
+    fn reset_and_clear_drop_read_overrides() {
+        let mut cpu = Cpu::new(0xC000);
+        cpu.load_bytes(0xC000, &[0xAD, 0x02, 0x20]);
+        cpu.set_read_override(4, 0x80);
+        cpu.reset(0xC000);
+        cpu.step_with_trace_and_cycles().expect("LDA");
+        assert_eq!(cpu.a(), 0x00);
     }
 }
 

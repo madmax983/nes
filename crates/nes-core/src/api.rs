@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::apu::{Apu, ApuSnapshot, DmcDmaRequest};
 use crate::cheat_codes::{CheatCode, CheatCodeError};
-use crate::cpu::{Cpu, CpuBusAccess, CpuError, CpuMmioRead, CpuSnapshot, CpuWrite};
+use crate::cpu::{
+    Cpu, CpuBusAccess, CpuError, CpuMmioRead, CpuSnapshot, CpuWrite, MAX_READ_OVERRIDE_CYCLE,
+};
 use crate::mapper::Mapper as _;
 use crate::mapper::{
     Axrom, AxromState, Camerica, CamericaState, Cnrom, CnromState, ColorDreams, ColorDreamsState,
@@ -1708,46 +1710,77 @@ impl NesCore {
         // every other instruction, `RTI` included, polls the updated flag.
         let opcode = self.cpu.read_byte(self.cpu.pc());
         let i_before = self.cpu.interrupt_disable();
-        let (trace, cpu_cycles) = self
-            .cpu
-            .step_with_trace_and_cycles()
-            .map_err(CoreError::CpuStepFailed)?;
-        // When trace is disabled, `trace` is an empty String (no heap alloc) and
-        // the bus_trace Vec is empty — skip the Option wrap and swap entirely.
-        if trace.is_empty() {
-            self.last_cpu_trace = None;
-        } else {
-            self.last_cpu_trace = Some(trace);
-            self.last_cpu_bus_trace.clear();
-            self.cpu.swap_bus_trace(&mut self.last_cpu_bus_trace);
-        }
-
-        let mut writes = core::mem::take(&mut self.scratch_writes);
-        writes.clear();
-        self.cpu.swap_writes(&mut writes);
-
-        let mut mmio_reads = core::mem::take(&mut self.scratch_mmio_reads);
-        mmio_reads.clear();
-        self.cpu.swap_mmio_reads(&mut mmio_reads);
-
         // With `I` set before and after, the poll result cannot matter, so
         // the hardware runs in one burst; otherwise it stops on the
         // next-to-last cycle to sample the IRQ line.
         let irq_may_be_taken = !i_before || matches!(opcode, 0x28 | 0x40 | 0x58 | 0x78);
-        let irq_polled =
-            self.replay_cpu_bus_side_effects(cpu_cycles, &writes, &mmio_reads, irq_may_be_taken);
-        self.scratch_writes = writes;
-        self.scratch_mmio_reads = mmio_reads;
+        let registers = self.cpu.registers();
+        // The CPU runs the whole instruction against the register image taken
+        // above, then the hardware catches up cycle by cycle. A `$2002` read
+        // that the hardware shows should have seen another value re-runs the
+        // instruction from the same registers with that value pinned to its
+        // bus cycle; the replay resumes at that cycle, as nothing before it
+        // changes (see `nes-proof/src/status_read_rerun.rs`).
+        let mut resume_cycle = 1_u8;
+        let mut poll = InterruptPoll::default();
+        let cpu_cycles = loop {
+            let (trace, cpu_cycles) = self
+                .cpu
+                .step_with_trace_and_cycles()
+                .map_err(CoreError::CpuStepFailed)?;
+            // When trace is disabled, `trace` is an empty String (no heap alloc) and
+            // the bus_trace Vec is empty — skip the Option wrap and swap entirely.
+            if trace.is_empty() {
+                self.last_cpu_trace = None;
+            } else {
+                self.last_cpu_trace = Some(trace);
+                self.last_cpu_bus_trace.clear();
+                self.cpu.swap_bus_trace(&mut self.last_cpu_bus_trace);
+            }
+
+            let mut writes = core::mem::take(&mut self.scratch_writes);
+            writes.clear();
+            self.cpu.swap_writes(&mut writes);
+
+            let mut mmio_reads = core::mem::take(&mut self.scratch_mmio_reads);
+            mmio_reads.clear();
+            self.cpu.swap_mmio_reads(&mut mmio_reads);
+
+            let outcome = self.replay_cpu_bus_side_effects(
+                cpu_cycles,
+                &writes,
+                &mmio_reads,
+                irq_may_be_taken,
+                resume_cycle,
+                &mut poll,
+            );
+            self.scratch_writes = writes;
+            self.scratch_mmio_reads = mmio_reads;
+            match outcome {
+                ReplayOutcome::Done => break cpu_cycles,
+                ReplayOutcome::Rerun { bus_cycle, value } => {
+                    self.cpu.restore_registers(registers);
+                    self.cpu.set_read_override(bus_cycle, value);
+                    resume_cycle = bus_cycle;
+                }
+            }
+        };
+        if resume_cycle > 1 {
+            self.cpu.clear_read_overrides();
+        }
 
         let cpu_cycles = u64::from(cpu_cycles);
 
+        // An NMI edge after the poll point waits for the next instruction.
+        let mut nmi_seen = poll.nmi;
         if let Some(page) = self.pending_oam_dma_page.take() {
             self.run_oam_dma(page);
+            nmi_seen = true;
         }
-        if self.ppu.take_nmi_pending() {
+        if nmi_seen && self.ppu.take_nmi_pending() {
             self.cpu.service_nmi();
             self.advance_hardware_cycles(7);
-        } else if irq_polled && !Self::polled_interrupt_disable(opcode, i_before, &self.cpu) {
+        } else if poll.irq && !Self::polled_interrupt_disable(opcode, i_before, &self.cpu) {
             self.cpu.enter_irq();
             self.advance_hardware_cycles(7);
         }
@@ -2289,48 +2322,63 @@ impl NesCore {
     }
 
     /// Runs the instruction's `cpu_cycles` of hardware time with its bus side
-    /// effects on their cycles, and returns the IRQ line level the 6502 polls:
-    /// at the end of the instruction's next-to-last cycle, before the last
-    /// cycle's bus access. With `poll_irq` false (the IRQ cannot be taken)
-    /// it skips the poll and returns `false`.
+    /// effects on their cycles, from bus cycle `resume_cycle` on (the cycles
+    /// before it already ran), and samples the interrupt lines into `poll`
+    /// the way the 6502 does: [`INTERRUPT_POLL_DOT`] dots into the
+    /// instruction's next-to-last cycle. With `poll_irq` false (the IRQ
+    /// cannot be taken) the IRQ sample reads `false`.
+    ///
+    /// Stops with [`ReplayOutcome::Rerun`] at a `$2002` read whose value
+    /// differs from `PPUSTATUS` on that cycle, before that cycle's side
+    /// effects: the hardware has then run exactly `bus_cycle - 1` cycles.
     fn replay_cpu_bus_side_effects(
         &mut self,
         cpu_cycles: u8,
         writes: &[CpuWrite],
         mmio_reads: &[CpuMmioRead],
         poll_irq: bool,
-    ) -> bool {
+        resume_cycle: u8,
+        poll: &mut InterruptPoll,
+    ) -> ReplayOutcome {
+        let poll_cycle = cpu_cycles.saturating_sub(1);
         if writes.is_empty() && mmio_reads.is_empty() {
             // With no bus access in this instruction nothing can clear an
             // IRQ source (they are all acknowledged by register accesses),
             // so a line that is already high stays high, and a low line only
             // needs the sample split when a source could rise this soon.
-            if !poll_irq || self.irq_line() || !self.irq_may_rise_within(cpu_cycles) {
-                let irq = poll_irq && self.irq_line();
+            // NMI likewise only rises at the vblank edge without a write.
+            let irq_split = poll_irq && !self.irq_line() && self.irq_may_rise_within(cpu_cycles);
+            let nmi_split = !self.ppu.nmi_pending() && self.ppu.nmi_may_rise_within(cpu_cycles);
+            if !(irq_split || nmi_split) || poll_cycle == 0 {
+                *poll = InterruptPoll {
+                    irq: poll_irq && self.irq_line(),
+                    nmi: true,
+                };
                 self.advance_hardware_cycles(u64::from(cpu_cycles));
-                return irq;
+                return ReplayOutcome::Done;
             }
-            let before_last = u64::from(cpu_cycles.saturating_sub(1));
-            self.advance_hardware_cycles(before_last);
-            let irq = self.irq_line();
-            self.advance_hardware_cycles(u64::from(cpu_cycles) - before_last);
-            return irq;
+            self.advance_hardware_cycles(u64::from(poll_cycle - 1));
+            *poll = self.advance_cycle_polling_interrupts(poll_irq);
+            self.advance_hardware_cycles(u64::from(cpu_cycles - poll_cycle));
+            return ReplayOutcome::Done;
         }
-        let mut irq = false;
 
-        let mut write_index = 0usize;
-        let mut read_index = 0usize;
+        let nmi_edge_possible = self.ppu.nmi_may_rise_within(cpu_cycles);
+        // Side effects before `resume_cycle` were applied by an earlier run.
+        let mut write_index = writes
+            .iter()
+            .take_while(|write| write.bus_cycle < resume_cycle)
+            .count();
+        let mut read_index = mmio_reads
+            .iter()
+            .take_while(|read| read.bus_cycle < resume_cycle)
+            .count();
         // Cycles not yet run. `advance_hardware_cycles(a)` then `(b)` equals
         // `(a + b)`, so the hardware only has to catch up before a cycle
         // that has a bus side effect; the cycles in between run as one burst.
         let mut pending_cycles = 0_u64;
 
-        for cycle in 1..=cpu_cycles {
-            if poll_irq && cycle == cpu_cycles {
-                self.advance_hardware_cycles(pending_cycles);
-                pending_cycles = 0;
-                irq = self.irq_line();
-            }
+        for cycle in resume_cycle..=cpu_cycles {
             let read_due =
                 read_index < mmio_reads.len() && mmio_reads[read_index].bus_cycle == cycle;
             let write_due = write_index < writes.len() && writes[write_index].bus_cycle == cycle;
@@ -2340,7 +2388,20 @@ impl NesCore {
             }
 
             while read_index < mmio_reads.len() && mmio_reads[read_index].bus_cycle == cycle {
-                self.apply_cpu_read_side_effect(mmio_reads[read_index].addr);
+                let read = mmio_reads[read_index];
+                // The override can only name cycles up to the longest
+                // instruction; past that (never on a 6502) keep the old value
+                // rather than re-run forever.
+                if read.addr == 0x2002 && cycle <= MAX_READ_OVERRIDE_CYCLE {
+                    let status = self.ppu.status();
+                    if status != read.value {
+                        return ReplayOutcome::Rerun {
+                            bus_cycle: cycle,
+                            value: status,
+                        };
+                    }
+                }
+                self.apply_cpu_read_side_effect(read.addr);
                 read_index += 1;
             }
 
@@ -2350,7 +2411,21 @@ impl NesCore {
                 write_index += 1;
             }
 
-            pending_cycles += 1;
+            if cycle == poll_cycle && (poll_irq || nmi_edge_possible) {
+                self.advance_hardware_cycles(pending_cycles);
+                pending_cycles = 0;
+                *poll = self.advance_cycle_polling_interrupts(poll_irq);
+            } else {
+                if cycle == poll_cycle {
+                    // Without a vblank edge in reach only the side effects
+                    // applied above move the NMI latch, so no catch-up.
+                    *poll = InterruptPoll {
+                        irq: false,
+                        nmi: self.ppu.nmi_pending(),
+                    };
+                }
+                pending_cycles += 1;
+            }
         }
         self.advance_hardware_cycles(pending_cycles);
 
@@ -2363,7 +2438,54 @@ impl NesCore {
             self.apply_cpu_write_side_effect(write.addr, write.value);
             write_index += 1;
         }
-        irq
+        ReplayOutcome::Done
+    }
+
+    /// Runs one CPU cycle like `advance_hardware_cycles(1)`, sampling the
+    /// IRQ line (when `poll_irq`) and the NMI latch [`INTERRUPT_POLL_DOT`]
+    /// PPU dots into it: the APU has stepped the cycle, the PPU and mapper
+    /// that many of its three dots.
+    fn advance_cycle_polling_interrupts(&mut self, poll_irq: bool) -> InterruptPoll {
+        // A line that is already high stays high through the cycle (only
+        // register accesses, applied before it, lower them); one that is low
+        // and cannot rise this cycle stays low. Either way the sample needs
+        // no split.
+        let irq_settled = !poll_irq || self.irq_line() || !self.irq_may_rise_within(1);
+        let nmi_settled = self.ppu.nmi_pending() || !self.ppu.nmi_may_rise_within(1);
+        if irq_settled && nmi_settled {
+            let poll = InterruptPoll {
+                irq: poll_irq && self.irq_line(),
+                nmi: self.ppu.nmi_pending(),
+            };
+            self.advance_hardware_cycles(1);
+            return poll;
+        }
+        self.scheduler.advance_by(1);
+        let dot_hooks = self.mapper_has_ppu_dot_hooks();
+        let dmc_request = self.apu.step_cpu_cycle(self.paused);
+        let mut poll = InterruptPoll::default();
+        let chr_fetches = self.ppu.records_chr_fetches();
+        for dot in 0..3 {
+            if dot == INTERRUPT_POLL_DOT {
+                poll = InterruptPoll {
+                    irq: poll_irq && self.irq_line(),
+                    nmi: self.ppu.nmi_pending(),
+                };
+            }
+            if chr_fetches {
+                self.ppu.step_dot();
+                if dot_hooks {
+                    self.run_mapper_dot_hooks();
+                }
+                self.pump_mapper_chr_fetches();
+            } else {
+                self.step_dots_batched(1, dot_hooks);
+            }
+        }
+        if let Some(request) = dmc_request {
+            self.apply_dmc_dma_request(request);
+        }
+        poll
     }
 
     fn apply_cpu_write_side_effect(&mut self, addr: u16, value: u8) {
@@ -3000,6 +3122,78 @@ mod tests {
         core
     }
 
+    /// An NROM core running `program` at `$8000` (NMI handler at `$9000`),
+    /// with the PPU parked so the next instruction starts at
+    /// `(scanline, dot)`.
+    fn nrom_core_at(program: &[u8], scanline: u16, dot: u16) -> NesCore {
+        let mut rom = vec![
+            0x4E, 0x45, 0x53, 0x1A, 2, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut prg = vec![0xEA_u8; 32 * 1024];
+        prg[..program.len()].copy_from_slice(program);
+        prg[0x7FFA..0x7FFC].copy_from_slice(&[0x00, 0x90]); // NMI
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]); // reset
+        rom.extend_from_slice(&prg);
+        rom.extend_from_slice(&[0; 8 * 1024]);
+        let mut core = NesCore::new();
+        core.load_ines_rom(&rom).expect("ROM loads");
+        core.ppu.write_register(0x2000, 0x80); // NMI on
+        while (core.ppu.scanline(), core.ppu.dot()) != (scanline, dot) {
+            core.ppu.step_dot();
+        }
+        core
+    }
+
+    /// `LDA $2002` reads on its 4th cycle, 9 dots after it starts.
+    const LDA_2002: [u8; 3] = [0xAD, 0x02, 0x20];
+
+    #[test]
+    fn status_read_sees_vblank_set_during_the_instruction() {
+        // The read lands on (241, 1), the edge dot: the old core answered
+        // from the instruction start, missed the flag and cleared it.
+        let mut core = nrom_core_at(&LDA_2002, 240, 333);
+        core.execute(Command::StepCpu).expect("LDA");
+        assert_eq!(core.cpu.a() & 0x80, 0x80, "flag seen on the read cycle");
+        assert_eq!(core.ppu.status() & 0x80, 0, "and cleared by the read");
+        assert_eq!(core.cpu_pc(), 0x8003, "NMI cancelled by the race");
+    }
+
+    #[test]
+    fn status_read_one_dot_early_suppresses_the_frame() {
+        let mut core = nrom_core_at(&LDA_2002, 240, 332);
+        core.execute(Command::StepCpu).expect("LDA");
+        assert_eq!(core.cpu.a() & 0x80, 0);
+        for _ in 0..100 {
+            core.execute(Command::StepCpu).expect("NOP");
+            assert_eq!(core.ppu.status() & 0x80, 0, "flag never set");
+            assert!(core.cpu_pc() < 0x9000, "no NMI");
+        }
+    }
+
+    #[test]
+    fn status_read_a_cycle_later_is_unaffected() {
+        let mut core = nrom_core_at(&LDA_2002, 240, 336);
+        core.execute(Command::StepCpu).expect("LDA");
+        assert_eq!(core.cpu.a() & 0x80, 0x80);
+        assert_eq!(core.cpu_pc(), 0x9000, "edge before the poll: NMI taken");
+    }
+
+    #[test]
+    fn enabling_nmi_in_vblank_waits_one_instruction() {
+        // LDA #$00; STA $2000; LDA #$80; STA $2000; NOP
+        let program = [
+            0xA9, 0x00, 0x8D, 0x00, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0xEA,
+        ];
+        let mut core = nrom_core_at(&program, 245, 0);
+        let _ = core.ppu.take_nmi_pending(); // the edge's NMI, long gone
+        for _ in 0..4 {
+            core.execute(Command::StepCpu).expect("setup");
+        }
+        assert_eq!(core.cpu_pc(), 0x800A, "the write lands after the poll");
+        core.execute(Command::StepCpu).expect("NOP");
+        assert_eq!(core.cpu_pc(), 0x9000, "taken after the next instruction");
+    }
+
     #[test]
     fn cli_delays_a_pending_irq_by_one_instruction() {
         let mut core = core_with_pending_irq(&[0x58, 0xEA]); // CLI; NOP
@@ -3591,6 +3785,31 @@ mod tests_new_mapper_deltas {
         let fme7 = LoadedMapper::Fme7(Fme7::from_prg_chr(vec![0; 32 * 1024], vec![0; 8 * 1024]));
         assert!(fme7.delta_to(&fme7.clone()).is_none());
     }
+}
+
+/// PPU dots of the 6502's next-to-last instruction cycle that run before it
+/// samples IRQ and NMI. One dot, against `$2002` reads that see the PPU at
+/// the start of their cycle, matches blargg's `ppu_vbl_nmi` NMI tests and
+/// `mmc3_test_2` scanline timing to the dot.
+const INTERRUPT_POLL_DOT: u32 = 1;
+
+/// Interrupt lines as the 6502 sampled them during an instruction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InterruptPoll {
+    /// The IRQ line was high (and the IRQ could be taken).
+    irq: bool,
+    /// The NMI edge latch was set; a later edge waits one instruction.
+    nmi: bool,
+}
+
+/// How [`NesCore::replay_cpu_bus_side_effects`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayOutcome {
+    /// Every cycle ran.
+    Done,
+    /// The `$2002` read on `bus_cycle` must return `value`: re-run the
+    /// instruction with that override and resume the replay there.
+    Rerun { bus_cycle: u8, value: u8 },
 }
 
 #[cfg(test)]
