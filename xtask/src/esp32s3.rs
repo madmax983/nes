@@ -314,6 +314,56 @@ mod tests {
         assert_eq!(read_log(Path::new("/definitely/not/here.log")), "");
     }
 
+    /// A stand-in QEMU that writes `log_text` to its `-serial file:` path,
+    /// then either idles (like a running frame loop) or exits.
+    #[cfg(unix)]
+    fn fake_qemu(dir: &Path, log_text: &str, idle: bool) -> Result<PathBuf> {
+        let path = dir.join("fake-qemu");
+        let tail = if idle { "exec sleep 30\n" } else { "exit 0\n" };
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in file:*) log=\"${{a#file:}}\";; esac; done\n\
+             printf '%s' '{log_text}' > \"$log\"\n{tail}"
+        );
+        fs::write_string(&path, &script)?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_run_stops_at_frame_60() -> Result<()> {
+        let dir = fs::temp_dir()?;
+        let qemu = fake_qemu(dir.path(), GOOD_LOG, true)?;
+        let start = Instant::now();
+        let log = run_qemu(
+            &qemu,
+            Path::new("flash.bin"),
+            &dir.path().join("serial.log"),
+            Duration::from_secs(20),
+        )?;
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "did not stop at frame 60"
+        );
+        check_serial_log(&log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_exiting_early_returns_its_partial_log() -> Result<()> {
+        let dir = fs::temp_dir()?;
+        let qemu = fake_qemu(dir.path(), "nes: boot\n", false)?;
+        let log = run_qemu(
+            &qemu,
+            Path::new("flash.bin"),
+            &dir.path().join("serial.log"),
+            Duration::from_secs(20),
+        )?;
+        assert_eq!(log, "nes: boot\n");
+        assert!(check_serial_log(&log).is_err());
+        Ok(())
+    }
+
     #[test]
     fn explicit_qemu_path_wins() -> Result<()> {
         let path = PathBuf::from("/opt/qemu/bin/qemu-system-xtensa");

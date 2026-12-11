@@ -79,12 +79,19 @@ fn no_std_args(features: Option<&str>) -> Vec<&str> {
     args
 }
 
-/// lcov report of the whole workspace via cargo-llvm-cov.
+/// lcov report of the workspace via cargo-llvm-cov.
+///
+/// xtask itself is excluded: most of it drives external tools (cargo, gh,
+/// QEMU, Verus), and each of its jobs runs end to end in CI on every PR that
+/// touches `xtask/`. Its unit tests still run in `cargo xtask test`. See
+/// ADR 0015.
 pub fn coverage(output: &Path) -> Result<()> {
     repo::cargo()
         .args([
             "llvm-cov",
             "--workspace",
+            "--exclude",
+            "xtask",
             "--all-features",
             "--all-targets",
             "--lcov",

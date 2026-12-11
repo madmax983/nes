@@ -93,10 +93,16 @@ stay.
 
 - Every job runs locally with the same command on Windows and Linux (jobs
   that need Linux-only tools, such as Verus install or QEMU, say so).
-- CI logic is Rust: clippy pedantic/nursery, unit tests for the parts that
-  can be tested without the tools (flash image, serial-log assertions,
-  fingerprint and checksum parsing, proof discovery, argument lists), and
-  it is covered by the workspace's own `clippy`/`test`/coverage jobs.
+- CI logic is Rust: clippy pedantic/nursery, and unit tests for the parts
+  that can be tested without the real tools (flash image, serial-log
+  assertions, the QEMU wait loop and Verus loop against stand-in scripts,
+  release staging, fingerprint and checksum parsing, argument lists).
+- xtask is excluded from the coverage report (`cargo xtask coverage`
+  passes `--exclude xtask`). Unit tests, with stand-in `verus`, QEMU and
+  `nes-relay` scripts on Unix, cover about 60% of its lines; the rest calls
+  cargo, gh, rustup, esptool and QEMU, which only CI's own runs of each job
+  exercise. Counting it would hold the workspace's 90% gate hostage to
+  mocking cargo. Every workflow that runs xtask code watches `xtask/**`.
 - Each workflow job compiles xtask first (about 15 s cold, cached after).
 - The workspace gains smop and its small dependency set (clap derive,
   `which`, `shellexpand`, `sha2`).

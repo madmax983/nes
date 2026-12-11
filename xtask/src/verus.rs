@@ -169,8 +169,11 @@ fn proof_files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn check(verus: &Path) -> Result<()> {
-    let dir = repo::root().join("crates/nes-proof/src");
-    let files = proof_files(&dir)?;
+    check_dir(verus, &repo::root().join("crates/nes-proof/src"))
+}
+
+fn check_dir(verus: &Path, dir: &Path) -> Result<()> {
+    let files = proof_files(dir)?;
     ensure!(
         !files.is_empty(),
         "no proof files found in {}",
@@ -251,6 +254,55 @@ mod tests {
     fn repository_has_proof_files() -> Result<()> {
         let files = proof_files(&repo::root().join("crates/nes-proof/src"))?;
         assert_ne!(files, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    /// A stand-in `verus` that fails on any file whose name contains "bad".
+    #[cfg(unix)]
+    fn fake_verus(dir: &Path) -> Result<PathBuf> {
+        let path = dir.join("fake-verus");
+        fs::write_string(
+            &path,
+            "#!/bin/sh\ncase \"$1\" in *bad*) exit 1;; esac\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_passes_when_every_proof_verifies() -> Result<()> {
+        let tools = fs::temp_dir()?;
+        let proofs = fs::temp_dir()?;
+        for name in ["lib.rs", "a.rs", "b.rs"] {
+            fs::write_string(proofs.path().join(name), "")?;
+        }
+        check_dir(&fake_verus(tools.path())?, proofs.path())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_names_every_failed_proof() -> Result<()> {
+        let tools = fs::temp_dir()?;
+        let proofs = fs::temp_dir()?;
+        for name in ["good.rs", "bad_one.rs", "bad_two.rs"] {
+            fs::write_string(proofs.path().join(name), "")?;
+        }
+        let err = check_dir(&fake_verus(tools.path())?, proofs.path())
+            .map_err(|e| e.to_string())
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            err,
+            "Verus failed on 2 of 3 file(s): bad_one.rs, bad_two.rs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_rejects_an_empty_proof_dir() -> Result<()> {
+        let proofs = fs::temp_dir()?;
+        assert!(check_dir(Path::new("verus"), proofs.path()).is_err());
         Ok(())
     }
 

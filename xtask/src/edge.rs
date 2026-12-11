@@ -458,6 +458,68 @@ mod tests {
         assert_eq!(stale_assets(&published, &built), ["old.zip"]);
     }
 
+    #[cfg(unix)]
+    fn executable(path: &Path, script: &str) -> Result<()> {
+        fs::write_string(path, script)?;
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn smoke_test_needs_the_usage_line() -> Result<()> {
+        let stage = fs::temp_dir()?;
+        let relay = stage.path().join("nes-relay");
+        executable(
+            &relay,
+            "#!/bin/sh\necho 'Usage: nes-relay [--bind <addr>]'\n",
+        )?;
+        smoke_test(stage.path(), "x86_64-unknown-linux-gnu")?;
+        executable(&relay, "#!/bin/sh\necho 'something else'\n")?;
+        assert!(smoke_test(stage.path(), "x86_64-unknown-linux-gnu").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_files_lays_out_the_release() -> Result<()> {
+        let root = fs::temp_dir()?;
+        let root = root.path();
+        let target = "x86_64-pc-windows-msvc";
+        let release = root.join("target").join(target).join("release");
+        fs::create_dir_all(&release)?;
+        for bin in BINS {
+            fs::write_string(release.join(format!("{bin}.exe")), bin)?;
+        }
+        fs::write_string(root.join("README.md"), "readme")?;
+        fs::write_string(root.join("nes.example.toml"), "toml")?;
+        fs::create_dir_all(root.join("config/ai"))?;
+        fs::write_string(root.join("config/ai/x.toml"), "x")?;
+
+        let stage = root.join("dist/nes-edge-x");
+        fs::create_dir_all(&stage)?;
+        fs::write_string(stage.join("stale.txt"), "old")?;
+        stage_files(root, target, &stage)?;
+
+        for bin in BINS {
+            assert_eq!(fs::read_string(stage.join(format!("{bin}.exe")))?, bin);
+        }
+        assert!(stage.join("README.md").is_file());
+        assert!(stage.join("nes.example.toml").is_file());
+        assert!(stage.join("config/ai/x.toml").is_file());
+        assert!(!stage.join("stale.txt").exists());
+        let commit = fs::read_string(stage.join("COMMIT"))?;
+        assert!(commit.trim().len() >= 40, "{commit:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn stage_files_fails_on_a_missing_binary() -> Result<()> {
+        let root = fs::temp_dir()?;
+        let stage = root.path().join("stage");
+        assert!(stage_files(root.path(), "x86_64-unknown-linux-gnu", &stage).is_err());
+        Ok(())
+    }
+
     #[test]
     fn publish_refuses_outside_actions() {
         if !gha::in_actions() {

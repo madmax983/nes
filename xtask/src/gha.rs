@@ -77,6 +77,11 @@ mod tests {
     }
 
     #[test]
+    fn group_returns_the_closure_value() {
+        assert_eq!(group("title", || 42), 42);
+    }
+
+    #[test]
     fn kv_file_appends_lines() -> Result<()> {
         let dir = fs::temp_dir()?;
         let file = dir.path().join("env");
