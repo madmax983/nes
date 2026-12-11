@@ -97,7 +97,7 @@ best to worst. The output fingerprints are identical for all builds.
 |---|---|---|
 | trunk, default release | 1.21-1.37 | 1.69-1.77 |
 | this change, default release | 0.72-0.79 | 1.00-1.07 |
-| trunk + PGO (`scripts/pgo-build.sh`) | 0.88-1.06 | 1.36-1.50 |
+| trunk + PGO (`cargo xtask pgo-build`) | 0.88-1.06 | 1.36-1.50 |
 | this change + PGO | 0.49-0.54 | 0.83-0.98 |
 
 Instruction counts (callgrind, 200 frames): homebrew 6.468 G -> 4.113 G
@@ -134,5 +134,5 @@ and the CPU (18%) are now the next largest items.
 cargo build --release -p nes-core --example profile_frames
 target/release/examples/profile_frames 3000 [rom]
 valgrind --tool=callgrind target/release/examples/profile_frames 200 [rom]
-scripts/pgo-build.sh -- -p nes-core
+cargo xtask pgo-build -- -p nes-core
 ```

@@ -14,6 +14,7 @@ members = [
     "crates/nes-relay",
     "crates/nes-rewind",
     "crates/nes-ai",
+    "xtask",
 ]
 # `crates/nes-embassy` is intentionally detached: it targets `no_std`
 # microcontrollers (and the Xtensa ESP32-S3 firmware under it), so it lives in
@@ -37,4 +38,4 @@ debug = false
 # across runs: all landed within about +/-5% and flipped sign between harnesses.
 # See ADR 0005 before adding any. Callgrind instruction counts agree (ADR 0007).
 # The option that does pay off is PGO: release binaries on the edge channel
-# are built with scripts/pgo-build.sh.
+# are built with `cargo xtask pgo-build`.

@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "CI and release automation: every GitHub Actions job runs `cargo xtask <job>`."
+
+[dependencies]
+# Only the smop modules the tasks use; `full` would pull ~140 crates into
+# every workspace build. See docs/adr/0015-ci-as-cargo-xtask.md.
+smop = { version = "0.4", default-features = false, features = ["sh", "fs", "path", "hash", "cli", "script"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

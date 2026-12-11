@@ -15,3 +15,5 @@ crates/nes-test-harness/fuzz/artifacts
 /artifacts/ai/snapshots/smb-1-1-control.state.json
 /config/ai/profiles/smb-control.toml
 /crates/nes-ai/config/ai/profiles/smb-control.toml
+# `cargo xtask edge build` output
+/dist/

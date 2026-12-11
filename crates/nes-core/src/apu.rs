@@ -1127,7 +1127,7 @@ impl Apu {
     }
 
     // ESP32-S3 QEMU builds only (see build.rs: `NES_QEMU_APU_STUB` is set
-    // by run-qemu-s3.sh / esp32s3-qemu.yml, never by host builds): the
+    // by `cargo xtask esp32s3 boot` / esp32s3-qemu.yml, never by host builds): the
     // Espressif QEMU fork faults on the mixer's float instructions, so
     // the boot test runs with silence. The real mixer below is the only
     // implementation host builds ever see.

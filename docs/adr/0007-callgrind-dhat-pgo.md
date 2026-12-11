@@ -3,7 +3,7 @@
 **Date:** 2026-12-08
 **Status:** Accepted
 **Context:** `crates/nes-core/src/ppu.rs` (`step_dot`), `crates/nes-core/src/api.rs`
-(`advance_hardware_cycles`), `scripts/pgo-build.sh`, `.github/workflows/edge-release.yml`
+(`advance_hardware_cycles`), `cargo xtask pgo-build`, `.github/workflows/edge-release.yml`
 
 ---
 
@@ -72,7 +72,7 @@ except MMC3, FME-7 and MMC5.
 2. **Mapper dot hooks are gated per burst.** `advance_hardware_cycles` and
    the DMC stall loop decide once (`has_ppu_dot_hooks`) whether to call the
    per-dot mapper hook. The mapper cannot change inside a burst.
-3. **Edge releases are built with PGO** via `scripts/pgo-build.sh`: an
+3. **Edge releases are built with PGO** via `cargo xtask pgo-build`: an
    instrumented build, a training run of `profile_frames` on both in-repo
    ROMs, `llvm-profdata merge`, then the real build with `-Cprofile-use`.
    The script fails if the PGO trainer's output fingerprint (state hash +
@@ -120,5 +120,5 @@ callgrind_annotate --auto=yes callgrind.out.<pid>
 cargo build --release -p nes-rewind --example frame_loop_allocs
 valgrind --tool=dhat target/release/examples/frame_loop_allocs 400   # compare with 100
 
-scripts/pgo-build.sh -- -p nes-core   # needs: rustup component add llvm-tools
+cargo xtask pgo-build -- -p nes-core   # needs: rustup component add llvm-tools
 ```

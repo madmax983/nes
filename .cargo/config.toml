@@ -1,0 +1,6 @@
+[alias]
+# `cargo xtask <job>` runs the CI/release automation in `xtask/`.
+# Its own target dir keeps the running xtask binary out of the way of the
+# workspace builds it starts (Windows can't overwrite a running .exe) and
+# keeps its smaller feature set from invalidating the main build cache.
+xtask = "run --quiet --package xtask --target-dir target/xtask --"

@@ -12,7 +12,7 @@
 //! `cargo --all-features` builds, where the real mixer must stay
 //! exercised (the APU hardware-fidelity tests assert that channel
 //! writes change the mixed output). Only the QEMU firmware build
-//! invocations (run-qemu-s3.sh, esp32s3-qemu.yml) set it.
+//! invocations (`cargo xtask esp32s3 boot`, esp32s3-qemu.yml) set it.
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(qemu_apu_stub)");

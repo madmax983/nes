@@ -29,23 +29,26 @@ Every push to `trunk` publishes prebuilt binaries (`nes-desktop`, `nes-tui`, `ne
 
 ## Verification Commands
 
+Every CI job is a `cargo xtask` command (see `xtask/` and
+`docs/adr/0015-ci-as-cargo-xtask.md`), so the same commands work on Windows
+and Linux:
+
 ```powershell
-cargo fmt --all
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-targets --all-features
-powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verus-check.ps1
+cargo xtask ci              # fmt check + clippy -D warnings + tests (the Windows job)
+cargo xtask fmt --fix       # format instead of check
+cargo xtask verus check     # every proof; finds verus via --verus, $VERUS, PATH or ~/verus/
+cargo xtask no-std          # nes-core for riscv32imc-unknown-none-elf, with and without `tas`
+cargo xtask coverage        # lcov.info, the format CI uploads (needs cargo-llvm-cov)
+cargo xtask pgo-build -- -p nes-core   # PGO release build (needs the llvm-tools component)
+cargo xtask esp32s3 host-gates         # fmt of all three workspaces + nes-core/nes-embassy tests
+cargo xtask esp32s3 boot --qemu <qemu-system-xtensa>   # ESP32-S3 firmware boot in QEMU
+cargo xtask --help          # everything else (edge release, Verus/QEMU installers)
 ```
 
 CI verifies every file in `crates/nes-proof/src` (except `lib.rs`) on Linux
-with a pinned Verus release (`VERUS_TAG` in `.github/workflows/ci.yml`) via
-`scripts/install-verus.sh` and `scripts/verus-check.sh`. A proof failure fails
-the build. New proof files are picked up automatically.
-
-Coverage locally (same format uploaded in CI):
-
-```powershell
-cargo llvm-cov --workspace --all-features --all-targets --lcov --output-path lcov.info
-```
+with a pinned Verus release (`VERUS_TAG` in `xtask/src/pins.rs`, installed by
+`cargo xtask verus install`). A proof failure fails the build. New proof files
+are picked up automatically.
 
 ## Runtime And ROM Config
 
