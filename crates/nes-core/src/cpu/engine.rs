@@ -467,6 +467,12 @@ impl Cpu {
         true
     }
 
+    /// Points `PC` at the NMI vector, for an NMI that hijacks a `BRK` after
+    /// it pushed its state (with `B` set) but before it fetched `$FFFE`.
+    pub fn hijack_brk_to_nmi(&mut self) {
+        self.pc = u16::from_le_bytes([self.peek(0xFFFA), self.peek(0xFFFB)]);
+    }
+
     /// Whether the interrupt-disable flag (`I`) is set.
     #[must_use]
     pub fn interrupt_disable(&self) -> bool {
@@ -1751,6 +1757,61 @@ impl Cpu {
                 self.pc = self.pc.wrapping_add(1);
                 Ok(trace)
             }
+            0x8B => {
+                // ANE/XAA: unstable on hardware; the common model uses the
+                // magic constant $EE (Nestopia, blargg's notes).
+                let imm = self.read(snapshot.pc.wrapping_add(1));
+                let trace =
+                    self.maybe_trace(snapshot, &[opcode, imm], format_args!("ANE #${imm:02X}"));
+                self.a = (self.a | 0xEE) & self.x & imm;
+                self.status.update_zn(self.a);
+                self.pc = self.pc.wrapping_add(2);
+                Ok(trace)
+            }
+            0x93 => {
+                let zp = self.read(snapshot.pc.wrapping_add(1));
+                let base = self.read_u16_zp(zp);
+                let trace =
+                    self.maybe_trace(snapshot, &[opcode, zp], format_args!("SHA (${zp:02X}),Y"));
+                self.store_and_high(base, self.y, self.a & self.x);
+                self.pc = self.pc.wrapping_add(2);
+                Ok(trace)
+            }
+            0x9B | 0x9C | 0x9E | 0x9F | 0xBB => {
+                let low = self.read(snapshot.pc.wrapping_add(1));
+                let high = self.read(snapshot.pc.wrapping_add(2));
+                let base = u16::from_le_bytes([low, high]);
+                let (mnemonic, index, reg) = match opcode {
+                    0x9B => ("TAS", self.y, "Y"),
+                    0x9C => ("SHY", self.x, "X"),
+                    0x9E => ("SHX", self.y, "Y"),
+                    0x9F => ("SHA", self.y, "Y"),
+                    _ => ("LAS", self.y, "Y"),
+                };
+                let trace = self.maybe_trace(
+                    snapshot,
+                    &[opcode, low, high],
+                    format_args!("{mnemonic} ${base:04X},{reg}"),
+                );
+                match opcode {
+                    0x9B => {
+                        self.sp = self.a & self.x;
+                        self.store_and_high(base, index, self.sp);
+                    }
+                    0x9C => self.store_and_high(base, index, self.y),
+                    0x9E => self.store_and_high(base, index, self.x),
+                    0x9F => self.store_and_high(base, index, self.a & self.x),
+                    _ => {
+                        let value = self.read(base.wrapping_add(u16::from(index))) & self.sp;
+                        self.a = value;
+                        self.x = value;
+                        self.sp = value;
+                        self.status.update_zn(value);
+                    }
+                }
+                self.pc = self.pc.wrapping_add(3);
+                Ok(trace)
+            }
             0xAB => {
                 let imm = self.read(snapshot.pc.wrapping_add(1));
                 let trace =
@@ -2579,6 +2640,20 @@ impl Cpu {
                 bus_cycle,
             });
         }
+    }
+
+    /// The SHA/SHX/SHY/TAS store: writes `value & (H + 1)`, where `H` is
+    /// the high byte of `base`, to `base + index`; when the index crosses a
+    /// page the stored value also replaces the address's high byte.
+    fn store_and_high(&mut self, base: u16, index: u8, value: u8) {
+        let addr = base.wrapping_add(u16::from(index));
+        let stored = value & ((base >> 8) as u8).wrapping_add(1);
+        let addr = if page_crossed(base, addr) {
+            (u16::from(stored) << 8) | (addr & 0x00FF)
+        } else {
+            addr
+        };
+        self.write_and_track(addr, stored);
     }
 
     fn lsr_value(&mut self, value: u8) -> u8 {

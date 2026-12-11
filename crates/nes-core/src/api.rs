@@ -1747,7 +1747,10 @@ impl NesCore {
             self.cpu.swap_mmio_reads(&mut mmio_reads);
 
             let outcome = self.replay_cpu_bus_side_effects(
-                cpu_cycles,
+                InstructionCycles {
+                    total: cpu_cycles,
+                    poll: Self::interrupt_poll_cycle(opcode, cpu_cycles),
+                },
                 &writes,
                 &mmio_reads,
                 irq_may_be_taken,
@@ -1777,14 +1780,55 @@ impl NesCore {
             self.run_oam_dma(page);
             nmi_seen = true;
         }
-        if nmi_seen && self.ppu.take_nmi_pending() {
+        if opcode == 0x00 {
+            // BRK polled only at its hijack point (see
+            // `interrupt_poll_cycle`): an NMI seen there takes over the
+            // vector fetch; it never runs an interrupt right after itself.
+            if nmi_seen && self.ppu.take_nmi_pending() {
+                self.cpu.hijack_brk_to_nmi();
+            }
+        } else if nmi_seen && self.ppu.take_nmi_pending() {
             self.cpu.service_nmi();
-            self.advance_hardware_cycles(7);
+            self.advance_hardware_cycles(INTERRUPT_SEQUENCE_CYCLES);
         } else if poll.irq && !Self::polled_interrupt_disable(opcode, i_before, &self.cpu) {
-            self.cpu.enter_irq();
-            self.advance_hardware_cycles(7);
+            self.run_irq_sequence();
         }
         Ok(cpu_cycles)
+    }
+
+    /// The 7-cycle IRQ sequence. An NMI the CPU sees by cycle
+    /// [`INTERRUPT_HIJACK_CYCLE`] (before the vector fetch) hijacks it: the
+    /// CPU pushes the same state but fetches the NMI vector, and the IRQ is
+    /// lost unless its line is still high afterwards. A later NMI waits for
+    /// the handler's first instruction, as no interrupt is polled at the end
+    /// of an interrupt sequence.
+    fn run_irq_sequence(&mut self) {
+        self.advance_hardware_cycles(u64::from(INTERRUPT_HIJACK_CYCLE - 1));
+        let poll = self.advance_cycle_polling_interrupts(false);
+        self.advance_hardware_cycles(INTERRUPT_SEQUENCE_CYCLES - u64::from(INTERRUPT_HIJACK_CYCLE));
+        if poll.nmi && self.ppu.take_nmi_pending() {
+            self.cpu.service_nmi();
+        } else {
+            self.cpu.enter_irq();
+        }
+    }
+
+    /// The bus cycle during which the CPU polls IRQ and NMI for the
+    /// instruction `opcode` that ran `cycles` cycles: the next-to-last one,
+    /// except for a taken branch that stays on its page (3 cycles), which
+    /// polls during its operand fetch and not again, so an interrupt that
+    /// arrives in its last two cycles waits one more instruction (blargg
+    /// `cpu_interrupts_v2` 5-branch_delays_irq). A page-crossing branch
+    /// polls again in its fix-up cycle, the usual next-to-last one.
+    fn interrupt_poll_cycle(opcode: u8, cycles: u8) -> u8 {
+        let is_branch = opcode & 0x1F == 0x10;
+        if is_branch && cycles == 3 {
+            1
+        } else if opcode == 0x00 {
+            INTERRUPT_HIJACK_CYCLE
+        } else {
+            cycles.saturating_sub(1)
+        }
     }
 
     /// The `I` flag the 6502 sees when it polls IRQ during the instruction
@@ -2334,14 +2378,17 @@ impl NesCore {
     /// effects: the hardware has then run exactly `bus_cycle - 1` cycles.
     fn replay_cpu_bus_side_effects(
         &mut self,
-        cpu_cycles: u8,
+        cycles: InstructionCycles,
         writes: &[CpuWrite],
         mmio_reads: &[CpuMmioRead],
         poll_irq: bool,
         resume_cycle: u8,
         poll: &mut InterruptPoll,
     ) -> ReplayOutcome {
-        let poll_cycle = cpu_cycles.saturating_sub(1);
+        let InstructionCycles {
+            total: cpu_cycles,
+            poll: poll_cycle,
+        } = cycles;
         if writes.is_empty() && mmio_reads.is_empty() {
             // With no bus access in this instruction nothing can clear an
             // IRQ source (they are all acknowledged by register accesses),
@@ -2463,13 +2510,14 @@ impl NesCore {
         }
         self.scheduler.advance_by(1);
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
+        let apu_irq = self.apu.irq_pending();
         let dmc_request = self.apu.step_cpu_cycle(self.paused);
         let mut poll = InterruptPoll::default();
         let chr_fetches = self.ppu.records_chr_fetches();
         for dot in 0..3 {
             if dot == INTERRUPT_POLL_DOT {
                 poll = InterruptPoll {
-                    irq: poll_irq && self.irq_line(),
+                    irq: poll_irq && (apu_irq || self.mapper_irq_pending()),
                     nmi: self.ppu.nmi_pending(),
                 };
             }
@@ -3201,6 +3249,58 @@ mod tests {
         assert_eq!(apu_status_read_with_flag_rising_after(4) & 0x40, 0);
     }
 
+    /// Runs `BRK` starting at each dot from (240, 330) to (240, 340), with the NMI
+    /// edge at (241, 1) in reach, and returns for each start whether the NMI
+    /// hijacked the BRK (straight to the NMI vector).
+    fn brk_hijacked_by_start_dot() -> Vec<bool> {
+        (330..=340)
+            .map(|dot| {
+                let mut core = nrom_core_at(&[0x00], 240, dot);
+                core.execute(Command::StepCpu).expect("BRK");
+                let hijacked = core.cpu_pc() == 0x9000;
+                let pushed_p = core.read_memory(0x0100 | u16::from(core.cpu.sp() + 1));
+                if hijacked {
+                    assert_ne!(pushed_p & 0x10, 0, "hijacked BRK still pushes B");
+                } else {
+                    // The IRQ/BRK vector is the NOP sled at $EAEA: the NMI
+                    // waits for the handler's first instruction.
+                    assert_eq!(core.cpu_pc(), 0xEAEA, "start dot {dot}");
+                    core.execute(Command::StepCpu).expect("NOP");
+                    assert_eq!(core.cpu_pc(), 0x9000, "NMI after one instruction");
+                }
+                hijacked
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nmi_hijacks_brk_only_before_the_vector_fetch() {
+        // Later starts put the edge earlier in the BRK: once it is seen by
+        // the hijack cycle, every later start hijacks too.
+        let hijacked = brk_hijacked_by_start_dot();
+        let first = hijacked.iter().position(|&h| h).expect("a hijack");
+        assert!(
+            first > 0,
+            "an edge after the vector fetch waits: {hijacked:?}"
+        );
+        assert!(hijacked[first..].iter().all(|&h| h), "{hijacked:?}");
+    }
+
+    #[test]
+    fn interrupt_poll_cycle_matches_the_6502() {
+        assert_eq!(NesCore::interrupt_poll_cycle(0xEA, 2), 1);
+        assert_eq!(NesCore::interrupt_poll_cycle(0xAD, 4), 3);
+        // Taken branch on its page: polled on the operand cycle only.
+        assert_eq!(NesCore::interrupt_poll_cycle(0x90, 3), 1);
+        // Not taken, or crossing a page: the usual next-to-last cycle.
+        assert_eq!(NesCore::interrupt_poll_cycle(0xD0, 2), 1);
+        assert_eq!(NesCore::interrupt_poll_cycle(0xF0, 4), 3);
+        assert_eq!(
+            NesCore::interrupt_poll_cycle(0x00, 7),
+            INTERRUPT_HIJACK_CYCLE
+        );
+    }
+
     #[test]
     fn status_read_one_dot_early_suppresses_the_frame() {
         let mut core = nrom_core_at(&LDA_2002, 240, 332);
@@ -3835,6 +3935,22 @@ mod tests_new_mapper_deltas {
 /// the start of their cycle, matches blargg's `ppu_vbl_nmi` NMI tests and
 /// `mmc3_test_2` scanline timing to the dot.
 const INTERRUPT_POLL_DOT: u32 = 1;
+
+/// CPU cycles of the `BRK` / IRQ / NMI sequence.
+const INTERRUPT_SEQUENCE_CYCLES: u64 = 7;
+
+/// Cycle of a `BRK` or IRQ sequence (1-based) on which the CPU last looks
+/// at the NMI latch before fetching the vector: an NMI seen then makes it
+/// fetch `$FFFA` instead of `$FFFE` (blargg `cpu_interrupts_v2` 2 and 3).
+const INTERRUPT_HIJACK_CYCLE: u8 = 4;
+
+/// An instruction's length and the cycle on which it polls interrupts
+/// ([`NesCore::interrupt_poll_cycle`]), both 1-based bus cycles.
+#[derive(Debug, Clone, Copy)]
+struct InstructionCycles {
+    total: u8,
+    poll: u8,
+}
 
 /// Interrupt lines as the 6502 sampled them during an instruction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

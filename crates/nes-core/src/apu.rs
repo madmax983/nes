@@ -757,9 +757,15 @@ pub struct Apu {
 
 impl Apu {
     /// Creates a power-on initialized APU.
+    ///
+    /// The APU runs one CPU cycle ahead of the PPU: within a CPU cycle it
+    /// steps before the CPU's bus access, so a `$4015` read or `$40xx` write
+    /// on cycle `c` sees the APU after cycle `c`, and the CPU's IRQ poll on
+    /// `c` sees the same state (ADR 0013). The core steps it in lockstep
+    /// with the PPU, so the lead is this one step at power-on.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut apu = Self {
             cpu_cycles: 0,
             frame_cycle: 0,
             quarter_frame_ticks: 0,
@@ -782,7 +788,10 @@ impl Apu {
             lp14k_prev_out_q16: 0,
             // One extra slot: a sample is pushed before the cap is enforced.
             samples: VecDeque::with_capacity(MAX_QUEUED_SAMPLES + 1),
-        }
+        };
+        // The lead: see above.
+        let _ = apu.step_cpu_cycle(false);
+        apu
     }
 
     /// Resets the APU to power-on state.
@@ -1449,11 +1458,12 @@ mod tests {
     }
 
     /// APU steps after `write_register(0x4017, 0)` until the frame IRQ flag
-    /// is set. The core applies a write before stepping the write's own
-    /// cycle, so step `n` is `n - 1` cycles after the write cycle.
+    /// is set. The APU has already stepped the write's own cycle (it leads
+    /// the bus access), so step `n` is cycle `n` after the write cycle, and
+    /// a `$4015` read on that cycle is the first to see the flag.
     fn cycles_to_frame_irq(odd_write_cycle: bool) -> u32 {
         let mut apu = Apu::new();
-        if odd_write_cycle {
+        if apu.total_cycles().is_multiple_of(2) == odd_write_cycle {
             let _ = apu.step_cpu_cycle(false);
         }
         apu.write_register(0x4017, 0x00);
@@ -1468,7 +1478,7 @@ mod tests {
     #[test]
     fn frame_irq_rises_29831_cycles_after_an_even_4017_write() {
         // blargg apu_test 6: a read 29,831 cycles after the write cycle is
-        // the first to see the flag; the APU step of the cycle before raised it.
+        // the first to see the flag.
         assert_eq!(cycles_to_frame_irq(false), 29_831);
         assert_eq!(cycles_to_frame_irq(true), 29_832, "odd write: one more");
     }
@@ -1495,6 +1505,9 @@ mod tests {
     #[test]
     fn frame_sequencer_quarter_frames_land_on_hardware_cycles() {
         let mut apu = Apu::new();
+        if !apu.total_cycles().is_multiple_of(2) {
+            let _ = apu.step_cpu_cycle(false);
+        }
         apu.write_register(0x4017, 0x00);
         let mut quarters = Vec::new();
         for cycle in 1..=2 * u32::from(FRAME_STEP_4_END) {
