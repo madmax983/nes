@@ -203,6 +203,10 @@ const NES_PALETTE_RGB: [(u8, u8, u8); 64] = [
     (0, 0, 0),
 ];
 
+/// Frames after which an I/O latch bit not refreshed reads as 0: about
+/// 600 ms, the typical decay time on hardware.
+const OPEN_BUS_DECAY_FRAMES: u64 = 36;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Serializable PPU state snapshot.
 pub struct PpuSnapshot {
@@ -286,6 +290,12 @@ pub struct PpuSnapshot {
     pub scroll_y: u8,
     /// Buffered read value for `$2007`.
     pub read_buffer: u8,
+    /// The PPU's I/O data latch ("decay register"), see [`Ppu::cpu_read_value`].
+    #[serde(default)]
+    pub open_bus: u8,
+    /// Frame on which each bit of `open_bus` was last refreshed.
+    #[serde(default)]
+    pub open_bus_refreshed: [u64; 8],
     /// X scroll captured at VBlank start (before NMI handler overwrites it).
     /// Used by `render_full_framebuffer()` so restored frames show the correct game-area scroll.
     pub render_scroll_x: u8,
@@ -349,6 +359,8 @@ pub struct Ppu {
     scroll_x: u8,
     scroll_y: u8,
     read_buffer: u8,
+    open_bus: u8,
+    open_bus_refreshed: [u64; 8],
     render_scroll_x: u8,
     render_scroll_y: u8,
     render_ctrl: u8,
@@ -580,6 +592,8 @@ impl Ppu {
             scroll_x: 0,
             scroll_y: 0,
             read_buffer: 0,
+            open_bus: 0,
+            open_bus_refreshed: [0; 8],
             render_scroll_x: 0,
             render_scroll_y: 0,
             render_ctrl: 0,
@@ -767,6 +781,8 @@ impl Ppu {
         self.scroll_x = 0;
         self.scroll_y = 0;
         self.read_buffer = 0;
+        self.open_bus = 0;
+        self.open_bus_refreshed = [0; 8];
         self.render_scroll_x = 0;
         self.render_scroll_y = 0;
         self.render_ctrl = 0;
@@ -834,6 +850,8 @@ impl Ppu {
         self.scroll_x = snapshot.scroll_x;
         self.scroll_y = snapshot.scroll_y;
         self.read_buffer = snapshot.read_buffer;
+        self.open_bus = snapshot.open_bus;
+        self.open_bus_refreshed = snapshot.open_bus_refreshed;
         self.render_scroll_x = snapshot.render_scroll_x;
         self.render_scroll_y = snapshot.render_scroll_y;
         self.render_ctrl = snapshot.render_ctrl;
@@ -891,6 +909,8 @@ impl Ppu {
             scroll_x: self.scroll_x,
             scroll_y: self.scroll_y,
             read_buffer: self.read_buffer,
+            open_bus: self.open_bus,
+            open_bus_refreshed: self.open_bus_refreshed,
             render_scroll_x: self.render_scroll_x,
             render_scroll_y: self.render_scroll_y,
             render_ctrl: self.render_ctrl,
@@ -1172,6 +1192,8 @@ impl Ppu {
 
     /// Writes a CPU-visible PPU register (`$2000-$2007`).
     pub fn write_register(&mut self, register: u16, value: u8) {
+        // Every register write, `$2002` included, drives the data bus.
+        self.refresh_open_bus(value, 0xFF);
         match register {
             0x2000 => self.write_ctrl(value),
             0x2001 => {
@@ -1341,6 +1363,67 @@ impl Ppu {
         self.write_toggle = false;
     }
 
+    /// The value a CPU read of PPU register `register` (`$2000-$2007`)
+    /// returns now, without side effects. Bits the register does not drive
+    /// come from the I/O latch (`open_bus`), which decays to 0 when not
+    /// refreshed (blargg `ppu_open_bus`):
+    ///
+    /// - `$2000`, `$2001`, `$2003`, `$2005`, `$2006`: all latch bits;
+    /// - `$2002`: status bits 7-5, latch bits 4-0;
+    /// - `$2004`: the OAM byte (attribute bits 2-4 read as 0);
+    /// - `$2007`: the read buffer, or for palette reads palette bits 5-0
+    ///   and latch bits 7-6.
+    #[must_use]
+    pub fn cpu_read_value(&self, register: u16) -> u8 {
+        let (value, driven) = self.driven_read_bits(register);
+        (value & driven) | (self.decayed_open_bus() & !driven)
+    }
+
+    /// Applies a CPU read of `register` that returned `value` to the I/O
+    /// latch: the bits the register drives are refreshed with it.
+    pub fn on_register_read(&mut self, register: u16, value: u8) {
+        let (_, driven) = self.driven_read_bits(register);
+        self.refresh_open_bus(value, driven);
+    }
+
+    /// `(value, mask)` of the bits a read of `register` drives itself.
+    fn driven_read_bits(&self, register: u16) -> (u8, u8) {
+        match register {
+            0x2002 => (self.status, 0xE0),
+            0x2004 => (self.peek_oam_data_for_cpu_read(), 0xFF),
+            0x2007 => {
+                if (0x3F00..=0x3FFF).contains(&(self.vram_addr & PPU_ADDR_MASK)) {
+                    (self.peek_data_for_cpu_read(), 0x3F)
+                } else {
+                    (self.read_buffer, 0xFF)
+                }
+            }
+            _ => (0, 0),
+        }
+    }
+
+    /// The latch with every bit not refreshed for [`OPEN_BUS_DECAY_FRAMES`]
+    /// cleared.
+    fn decayed_open_bus(&self) -> u8 {
+        let mut value = self.open_bus;
+        for (bit, &refreshed) in self.open_bus_refreshed.iter().enumerate() {
+            if self.frame_counter.saturating_sub(refreshed) >= OPEN_BUS_DECAY_FRAMES {
+                value &= !(1 << bit);
+            }
+        }
+        value
+    }
+
+    fn refresh_open_bus(&mut self, value: u8, mask: u8) {
+        let current = self.decayed_open_bus();
+        self.open_bus = (current & !mask) | (value & mask);
+        for (bit, refreshed) in self.open_bus_refreshed.iter_mut().enumerate() {
+            if mask & (1 << bit) != 0 {
+                *refreshed = self.frame_counter;
+            }
+        }
+    }
+
     /// Returns current `$2007` visible read value without side-effects.
     #[must_use]
     pub fn peek_data_for_cpu_read(&self) -> u8 {
@@ -1355,7 +1438,13 @@ impl Ppu {
     /// Returns current OAM byte at `OAMADDR` without side-effects.
     #[must_use]
     pub fn peek_oam_data_for_cpu_read(&self) -> u8 {
-        self.oam[self.oam_addr as usize]
+        let value = self.oam[self.oam_addr as usize];
+        // Attribute bytes have no storage for bits 2-4.
+        if self.oam_addr & 3 == 2 {
+            value & 0xE3
+        } else {
+            value
+        }
     }
 
     /// Consumes a `$2007` read with buffered-read behavior.
@@ -1412,12 +1501,6 @@ impl Ppu {
     #[must_use]
     pub fn ctrl(&self) -> u8 {
         self.ctrl
-    }
-
-    /// Returns `PPUMASK`.
-    #[must_use]
-    pub fn mask(&self) -> u8 {
-        self.mask
     }
 
     /// Returns `PPUSTATUS`.
@@ -2727,6 +2810,66 @@ mod tests {
     use crate::constants::{FRAME_RGBA_BYTES, FRAME_WIDTH};
     use crate::rom::NametableMirroring;
     use alloc::{format, vec::Vec};
+
+    /// Steps whole frames, so the I/O latch can decay.
+    fn run_frames(ppu: &mut Ppu, frames: u64) {
+        let target = ppu.frame_counter() + frames;
+        while ppu.frame_counter() < target {
+            ppu.step_dot();
+        }
+    }
+
+    #[test]
+    fn register_writes_drive_the_open_bus_latch() {
+        let mut ppu = Ppu::new();
+        ppu.write_register(0x2002, 0x55);
+        for register in [0x2000, 0x2001, 0x2003, 0x2005, 0x2006] {
+            assert_eq!(ppu.cpu_read_value(register), 0x55, "{register:#06X}");
+        }
+        // $2002 drives only its top three bits.
+        assert_eq!(ppu.cpu_read_value(0x2002) & 0x1F, 0x15);
+    }
+
+    #[test]
+    fn open_bus_bits_decay_unless_refreshed() {
+        let mut ppu = Ppu::new();
+        ppu.write_register(0x2003, 0xFF);
+        run_frames(&mut ppu, super::OPEN_BUS_DECAY_FRAMES - 1);
+        assert_eq!(ppu.cpu_read_value(0x2000), 0xFF, "not yet");
+        // A $2002 read refreshes only bits 7-5 (with the status there).
+        ppu.on_register_read(0x2002, 0xE0);
+        run_frames(&mut ppu, 1);
+        assert_eq!(ppu.cpu_read_value(0x2000), 0xE0, "low bits decayed");
+        run_frames(&mut ppu, super::OPEN_BUS_DECAY_FRAMES);
+        assert_eq!(ppu.cpu_read_value(0x2000), 0);
+    }
+
+    #[test]
+    fn palette_reads_take_bits_7_6_from_the_latch() {
+        let mut ppu = Ppu::new();
+        ppu.write_register(0x2006, 0x3F);
+        ppu.write_register(0x2006, 0x00);
+        ppu.write_register(0x2007, 0x2A);
+        ppu.write_register(0x2006, 0x3F);
+        ppu.write_register(0x2006, 0x00);
+        ppu.write_register(0x2002, 0xC0);
+        assert_eq!(ppu.cpu_read_value(0x2007), 0xC0 | 0x2A);
+        ppu.write_register(0x2002, 0x00);
+        assert_eq!(ppu.cpu_read_value(0x2007), 0x2A);
+    }
+
+    #[test]
+    fn oam_attribute_reads_clear_bits_2_to_4() {
+        let mut ppu = Ppu::new();
+        ppu.write_register(0x2003, 0x02);
+        ppu.write_register(0x2004, 0xFF);
+        ppu.write_register(0x2003, 0x02);
+        assert_eq!(ppu.cpu_read_value(0x2004), 0xE3);
+        ppu.write_register(0x2003, 0x01);
+        ppu.write_register(0x2004, 0xFF);
+        ppu.write_register(0x2003, 0x01);
+        assert_eq!(ppu.cpu_read_value(0x2004), 0xFF, "tile byte is whole");
+    }
 
     /// The framebuffer stores palette indices and is expanded through this
     /// table on read, so the table *is* the rendered output. The entries above

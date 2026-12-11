@@ -270,7 +270,8 @@ fn sta_absolute_x_writes_indexed_target() {
         vec![CpuPrgWrite {
             addr: 0x8001,
             value: 0x77,
-            bus_cycle: 4
+            // Opcode, low, high, dummy read of $8001 (no page carry), write.
+            bus_cycle: 5
         }]
     );
 }
@@ -380,4 +381,42 @@ fn irq_service_is_masked_when_interrupt_disable_is_set() {
     let mut bus = Vec::new();
     cpu.swap_bus_trace(&mut bus);
     assert!(bus.is_empty());
+}
+
+/// MMIO reads (address, bus cycle) of the next instruction.
+fn mmio_reads_of(program: &[u8], setup_steps: usize) -> Vec<(u16, u8)> {
+    let mut cpu = Cpu::new(0xC000);
+    cpu.load_bytes(0xC000, program);
+    for _ in 0..setup_steps {
+        cpu.step_with_trace().unwrap();
+    }
+    cpu.step_with_trace().unwrap();
+    let mut reads = Vec::new();
+    cpu.swap_mmio_reads(&mut reads);
+    reads
+        .iter()
+        .map(|read| (read.addr, read.bus_cycle))
+        .collect()
+}
+
+#[test]
+fn indexed_store_dummy_reads_the_uncorrected_address() {
+    // LDY #$07 ; STA $2000,Y: dummy read of $2007 on cycle 4 (Bisqwit
+    // test_ppu_read_buffer #35).
+    let reads = mmio_reads_of(&[0xA0, 0x07, 0x99, 0x00, 0x20], 1);
+    assert_eq!(reads, vec![(0x2007, 4)]);
+    // LDY #$17 ; STA $1FF0,Y: the dummy read is $1F07 (RAM), not $2007 (#36).
+    let reads = mmio_reads_of(&[0xA0, 0x17, 0x99, 0xF0, 0x1F], 1);
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+#[test]
+fn indexed_load_dummy_reads_only_on_a_page_cross() {
+    // LDX #$01 ; LDA $2006,X: same page, one read of $2007 on cycle 4.
+    let reads = mmio_reads_of(&[0xA2, 0x01, 0xBD, 0x06, 0x20], 1);
+    assert_eq!(reads, vec![(0x2007, 4)]);
+    // LDX #$10 ; LDA $1FF7,X: crosses into $2007; dummy at $1F07 (RAM),
+    // then the real read on cycle 5.
+    let reads = mmio_reads_of(&[0xA2, 0x10, 0xBD, 0xF7, 0x1F], 1);
+    assert_eq!(reads, vec![(0x2007, 5)]);
 }

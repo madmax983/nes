@@ -28,11 +28,28 @@ const LPF_14K_A_Q16: i64 = 56_619;
 const SOFT_CLIP_KNEE: i64 = 28_000;
 const SOFT_CLIP_RATIO_SHIFT: u32 = 2;
 
-const FRAME_STEP_1: u16 = 3_729;
-const FRAME_STEP_2: u16 = 7_457;
-const FRAME_STEP_3: u16 = 11_186;
-const FRAME_STEP_4: u16 = 14_916;
-const FRAME_STEP_5: u16 = 18_641;
+// Frame sequencer steps in CPU cycles after the sequencer (re)started
+// (NTSC). The often-quoted 3728.5/7456.5/... figures are APU cycles, two
+// CPU cycles each.
+/// First quarter-frame clock.
+const FRAME_STEP_1: u16 = 7_457;
+/// Quarter- and half-frame clock.
+const FRAME_STEP_2: u16 = 14_913;
+/// Second quarter-frame clock.
+const FRAME_STEP_3: u16 = 22_371;
+/// 4-step mode: the frame IRQ flag is raised on this cycle and the next two.
+const FRAME_STEP_4_IRQ: u16 = 29_828;
+/// 4-step mode: quarter- and half-frame clock (IRQ flag raised too).
+const FRAME_STEP_4: u16 = 29_829;
+/// 4-step mode: last cycle of the sequence (IRQ flag raised), then it wraps.
+const FRAME_STEP_4_END: u16 = 29_830;
+/// 5-step mode: quarter- and half-frame clock.
+const FRAME_STEP_5: u16 = 37_281;
+/// 5-step mode: last cycle of the sequence, then it wraps.
+const FRAME_STEP_5_END: u16 = 37_282;
+/// CPU cycles from a `$4017` write to the sequencer reset when the write
+/// lands on an even (APU "put") cycle; one more on an odd cycle.
+const FRAME_WRITE_DELAY: u8 = 3;
 
 const DUTY_TABLE: [[u8; 8]; 4] = [
     [0, 1, 0, 0, 0, 0, 0, 0], // 12.5%
@@ -51,7 +68,7 @@ const NOISE_PERIOD_TABLE: [u16; 16] = [
 ];
 
 const DMC_RATE_TABLE: [u16; 16] = [
-    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 85, 72, 54,
+    428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
 ];
 
 const LENGTH_TABLE: [u8; 32] = [
@@ -690,6 +707,12 @@ pub struct ApuSnapshot {
     frame_irq_pending: bool,
     frame_irq_inhibit: bool,
     frame_mode_5: bool,
+    /// Value of a `$4017` write that has not reset the sequencer yet.
+    #[serde(default)]
+    frame_write_value: u8,
+    /// CPU cycles until `frame_write_value` takes effect (0: none pending).
+    #[serde(default)]
+    frame_write_delay: u8,
     pulse1: PulseChannel,
     pulse2: PulseChannel,
     triangle: TriangleChannel,
@@ -714,6 +737,10 @@ pub struct Apu {
     frame_irq_pending: bool,
     frame_irq_inhibit: bool,
     frame_mode_5: bool,
+    /// Value of a `$4017` write that has not reset the sequencer yet.
+    frame_write_value: u8,
+    /// CPU cycles until `frame_write_value` takes effect (0: none pending).
+    frame_write_delay: u8,
     pulse1: PulseChannel,
     pulse2: PulseChannel,
     triangle: TriangleChannel,
@@ -730,9 +757,15 @@ pub struct Apu {
 
 impl Apu {
     /// Creates a power-on initialized APU.
+    ///
+    /// The APU runs one CPU cycle ahead of the PPU: within a CPU cycle it
+    /// steps before the CPU's bus access, so a `$4015` read or `$40xx` write
+    /// on cycle `c` sees the APU after cycle `c`, and the CPU's IRQ poll on
+    /// `c` sees the same state (ADR 0013). The core steps it in lockstep
+    /// with the PPU, so the lead is this one step at power-on.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut apu = Self {
             cpu_cycles: 0,
             frame_cycle: 0,
             quarter_frame_ticks: 0,
@@ -740,6 +773,8 @@ impl Apu {
             frame_irq_pending: false,
             frame_irq_inhibit: false,
             frame_mode_5: false,
+            frame_write_value: 0,
+            frame_write_delay: 0,
             pulse1: PulseChannel::boot_tone(),
             pulse2: PulseChannel::new(false),
             triangle: TriangleChannel::new(),
@@ -753,7 +788,10 @@ impl Apu {
             lp14k_prev_out_q16: 0,
             // One extra slot: a sample is pushed before the cap is enforced.
             samples: VecDeque::with_capacity(MAX_QUEUED_SAMPLES + 1),
-        }
+        };
+        // The lead: see above.
+        let _ = apu.step_cpu_cycle(false);
+        apu
     }
 
     /// Resets the APU to power-on state.
@@ -772,6 +810,8 @@ impl Apu {
             frame_irq_pending: self.frame_irq_pending,
             frame_irq_inhibit: self.frame_irq_inhibit,
             frame_mode_5: self.frame_mode_5,
+            frame_write_value: self.frame_write_value,
+            frame_write_delay: self.frame_write_delay,
             pulse1: self.pulse1,
             pulse2: self.pulse2,
             triangle: self.triangle,
@@ -796,6 +836,8 @@ impl Apu {
         self.frame_irq_pending = snapshot.frame_irq_pending;
         self.frame_irq_inhibit = snapshot.frame_irq_inhibit;
         self.frame_mode_5 = snapshot.frame_mode_5;
+        self.frame_write_value = snapshot.frame_write_value;
+        self.frame_write_delay = snapshot.frame_write_delay;
         self.pulse1 = snapshot.pulse1;
         self.pulse2 = snapshot.pulse2;
         self.triangle = snapshot.triangle;
@@ -951,7 +993,7 @@ impl Apu {
     pub fn irq_may_rise_within(&self, cycles: u8) -> bool {
         let frame_irq = !self.frame_mode_5
             && !self.frame_irq_inhibit
-            && self.frame_cycle.saturating_add(u16::from(cycles)) >= FRAME_STEP_4;
+            && self.frame_cycle.saturating_add(u16::from(cycles)) >= FRAME_STEP_4_IRQ;
         // A DMC IRQ rises when the last sample byte is fetched.
         let dmc_irq = self.dmc.irq_enabled && self.dmc.bytes_remaining <= 1;
         frame_irq || dmc_irq
@@ -996,12 +1038,33 @@ impl Apu {
         self.dmc.clear_irq();
     }
 
+    /// `$4017`: the IRQ inhibit bit acts at once; the mode change and
+    /// sequencer reset land [`FRAME_WRITE_DELAY`] CPU cycles after the write
+    /// cycle, or one more when the write falls on an odd cycle.
     fn write_frame_counter(&mut self, value: u8) {
-        self.frame_mode_5 = value & 0x80 != 0;
         self.frame_irq_inhibit = value & 0x40 != 0;
         if self.frame_irq_inhibit {
             self.frame_irq_pending = false;
         }
+        self.frame_write_value = value;
+        self.frame_write_delay = if self.cpu_cycles.is_multiple_of(2) {
+            FRAME_WRITE_DELAY
+        } else {
+            FRAME_WRITE_DELAY + 1
+        };
+    }
+
+    /// Counts down a pending `$4017` write; on its last cycle the sequencer
+    /// restarts in the new mode, and 5-step mode clocks every unit at once.
+    fn step_frame_write(&mut self) {
+        if self.frame_write_delay == 0 {
+            return;
+        }
+        self.frame_write_delay -= 1;
+        if self.frame_write_delay > 0 {
+            return;
+        }
+        self.frame_mode_5 = self.frame_write_value & 0x80 != 0;
         self.frame_cycle = 0;
         if self.frame_mode_5 {
             self.clock_quarter_frame();
@@ -1020,37 +1083,31 @@ impl Apu {
     }
 
     fn clock_frame_sequencer(&mut self) {
-        if self.frame_mode_5 {
-            match self.frame_cycle {
-                FRAME_STEP_1 | FRAME_STEP_3 => self.clock_quarter_frame(),
-                FRAME_STEP_2 | FRAME_STEP_5 => {
-                    self.clock_quarter_frame();
-                    self.clock_half_frame();
-                    if self.frame_cycle == FRAME_STEP_5 {
-                        self.frame_cycle = 0;
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
         match self.frame_cycle {
             FRAME_STEP_1 | FRAME_STEP_3 => self.clock_quarter_frame(),
             FRAME_STEP_2 => {
                 self.clock_quarter_frame();
                 self.clock_half_frame();
             }
-            FRAME_STEP_4 => {
+            FRAME_STEP_5 if self.frame_mode_5 => {
                 self.clock_quarter_frame();
                 self.clock_half_frame();
+            }
+            FRAME_STEP_5_END if self.frame_mode_5 => self.frame_cycle = 0,
+            FRAME_STEP_4_IRQ..=FRAME_STEP_4_END if !self.frame_mode_5 => {
                 if !self.frame_irq_inhibit {
                     self.frame_irq_pending = true;
                 }
-                self.frame_cycle = 0;
+                if self.frame_cycle == FRAME_STEP_4 {
+                    self.clock_quarter_frame();
+                    self.clock_half_frame();
+                } else if self.frame_cycle == FRAME_STEP_4_END {
+                    self.frame_cycle = 0;
+                }
             }
             _ => {}
         }
+        self.step_frame_write();
     }
 
     fn clock_quarter_frame(&mut self) {
@@ -1400,6 +1457,105 @@ mod tests {
         assert!(dmc.irq_pending, "finishing the sample should latch DMC IRQ");
     }
 
+    /// APU steps after `write_register(0x4017, 0)` until the frame IRQ flag
+    /// is set. The APU has already stepped the write's own cycle (it leads
+    /// the bus access), so step `n` is cycle `n` after the write cycle, and
+    /// a `$4015` read on that cycle is the first to see the flag.
+    fn cycles_to_frame_irq(odd_write_cycle: bool) -> u32 {
+        let mut apu = Apu::new();
+        if apu.total_cycles().is_multiple_of(2) == odd_write_cycle {
+            let _ = apu.step_cpu_cycle(false);
+        }
+        apu.write_register(0x4017, 0x00);
+        let mut cycles = 0_u32;
+        while !apu.irq_pending() {
+            let _ = apu.step_cpu_cycle(false);
+            cycles += 1;
+        }
+        cycles
+    }
+
+    #[test]
+    fn frame_irq_rises_29831_cycles_after_an_even_4017_write() {
+        // blargg apu_test 6: a read 29,831 cycles after the write cycle is
+        // the first to see the flag.
+        assert_eq!(cycles_to_frame_irq(false), 29_831);
+        assert_eq!(cycles_to_frame_irq(true), 29_832, "odd write: one more");
+    }
+
+    #[test]
+    fn frame_irq_flag_is_raised_on_three_consecutive_cycles() {
+        let mut apu = Apu::new();
+        apu.write_register(0x4017, 0x00);
+        while !apu.irq_pending() {
+            let _ = apu.step_cpu_cycle(false);
+        }
+        // Acknowledging on the first two cycles does not stick ...
+        for _ in 0..2 {
+            let _ = apu.read_status();
+            let _ = apu.step_cpu_cycle(false);
+            assert!(apu.irq_pending(), "raised again");
+        }
+        // ... after the third it does.
+        let _ = apu.read_status();
+        let _ = apu.step_cpu_cycle(false);
+        assert!(!apu.irq_pending());
+    }
+
+    #[test]
+    fn frame_sequencer_quarter_frames_land_on_hardware_cycles() {
+        let mut apu = Apu::new();
+        if !apu.total_cycles().is_multiple_of(2) {
+            let _ = apu.step_cpu_cycle(false);
+        }
+        apu.write_register(0x4017, 0x00);
+        let mut quarters = Vec::new();
+        for cycle in 1..=2 * u32::from(FRAME_STEP_4_END) {
+            let before = apu.quarter_frame_ticks();
+            let _ = apu.step_cpu_cycle(false);
+            if apu.quarter_frame_ticks() != before {
+                quarters.push(cycle);
+            }
+        }
+        // The reset lands 3 cycles after the write, then the steps follow.
+        let start = u32::from(FRAME_WRITE_DELAY);
+        let end = u32::from(FRAME_STEP_4_END);
+        let steps = [FRAME_STEP_1, FRAME_STEP_2, FRAME_STEP_3, FRAME_STEP_4].map(u32::from);
+        let expected: Vec<u32> = steps
+            .iter()
+            .map(|step| start + step)
+            .chain(steps.iter().map(|step| start + end + step))
+            .filter(|&cycle| cycle <= 2 * end)
+            .collect();
+        assert_eq!(quarters, expected);
+    }
+
+    #[test]
+    fn five_step_mode_has_no_irq_and_a_longer_sequence() {
+        let mut apu = Apu::new();
+        apu.write_register(0x4017, 0x80);
+        let mut halves = 0;
+        for _ in 0..u32::from(FRAME_STEP_5_END) + 3 {
+            let before = apu.half_frame_ticks();
+            let _ = apu.step_cpu_cycle(false);
+            halves += apu.half_frame_ticks() - before;
+            assert!(!apu.irq_pending());
+        }
+        // The write's own clock, step 2 and step 5.
+        assert_eq!(halves, 3);
+    }
+
+    #[test]
+    fn dmc_rates_match_ntsc_hardware() {
+        // blargg apu_test 8 (`8-dmc_rates`): rate 13 is 84 CPU cycles.
+        assert_eq!(
+            DMC_RATE_TABLE,
+            [
+                428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54
+            ]
+        );
+    }
+
     /// Soundness of the core's poll-split gate: the frame IRQ only rises in
     /// a window `irq_may_rise_within` flagged, and inhibit or 5-step mode
     /// rule it out.
@@ -1421,11 +1577,14 @@ mod tests {
 
         let mut inhibited = Apu::new();
         inhibited.write_register(0x4017, 0x40);
-        inhibited.frame_cycle = FRAME_STEP_4 - 1;
+        inhibited.frame_cycle = FRAME_STEP_4_IRQ - 1;
         assert!(!inhibited.irq_may_rise_within(7));
         let mut five = Apu::new();
         five.write_register(0x4017, 0x80);
-        five.frame_cycle = FRAME_STEP_4 - 1;
+        for _ in 0..4 {
+            let _ = five.step_cpu_cycle(false);
+        }
+        five.frame_cycle = FRAME_STEP_4_IRQ - 1;
         assert!(!five.irq_may_rise_within(7));
     }
 }
