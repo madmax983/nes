@@ -34,6 +34,11 @@ use nes_embassy::EmuDriver;
 
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 
+// App descriptor the ESP-IDF second-stage bootloader (and espflash 4.x)
+// require. Real hardware only: the QEMU image has no bootloader.
+#[cfg(not(feature = "qemu"))]
+esp_bootloader_esp_idf::esp_app_desc!();
+
 /// Target frame period: 60 Hz.
 #[cfg(not(feature = "qemu"))]
 const FRAME_PERIOD: Duration = Duration::from_micros(16_667);
@@ -45,6 +50,8 @@ const LOG_EVERY_N_FRAMES: u64 = 60;
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) {
     heap_allocator!(size: board::HEAP_BYTES);
+    // Reclaimed bootloader RAM: safe to use now that the app is running.
+    heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: board::DRAM2_HEAP_BYTES);
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
