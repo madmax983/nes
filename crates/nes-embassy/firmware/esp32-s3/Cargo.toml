@@ -37,6 +37,11 @@ nes-embassy = { path = "../..", default-features = false }
 esp-hal = { version = "1.2", features = ["esp32s3", "unstable", "rt"] }
 esp-rtos = { version = "0.4", features = ["esp32s3", "embassy"] }
 esp-alloc = { version = "0.11", features = ["esp32s3"] }
+# ESP-IDF app descriptor (`esp_app_desc!` in main.rs). espflash 4.x refuses
+# to flash an image without one, because its default second-stage bootloader
+# checks it. 0.6 is the line that pairs with esp-hal 1.2. Not emitted in
+# `qemu` builds, which boot from offset 0 with no bootloader.
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
 esp-backtrace = { version = "0.15", features = ["esp32s3", "panic-handler", "println"] }
 # Serial logging for bring-up and the QEMU CI boot test. `uart` (not the
 # default USB-serial/JTAG) so the output lands on UART0, which QEMU captures

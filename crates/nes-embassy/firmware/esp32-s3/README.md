@@ -33,17 +33,23 @@ Swap the model in `src/display.rs` for ILI9341 320x240.
 
 ## Toolchain
 
-You need the esp-rs Xtensa toolchain (install via `espup`) new enough for
-`esp-rtos 0.4` (Rust >= 1.95):
+Full step-by-step procedure for a real board (hardware, wiring, Windows
+setup, expected log, troubleshooting): [`docs/runbooks/esp32.md`](../../../../docs/runbooks/esp32.md).
+
+You need the esp-rs Xtensa toolchain pinned to **1.97.0.0** (1.100.0.0 breaks
+esp-hal 1.2's link) and espflash 4.x:
 
 ```sh
-espup install
-# ...follow espup's instructions to export the toolchain...
+espup install --targets esp32s3 --toolchain-version 1.97.0.0
+. ~/export-esp.sh            # Windows: new terminal, or . $HOME\export-esp.ps1
+cargo install espflash --locked
 cd crates/nes-embassy/firmware/esp32-s3
-cargo check
-cargo build --release
+cargo +esp build --release
 espflash flash --monitor target/xtensa-esp32s3-none-elf/release/nes-esp32-s3
 ```
+
+Connect through the board's USB-to-UART port: the log goes to UART0
+(GPIO43/44), not the native USB-Serial-JTAG port.
 
 `cargo check`/`cargo build` cannot run on the host target: this crate only
 builds for `xtensa-esp32s3-none-elf` (see `.cargo/config.toml`).
@@ -56,7 +62,8 @@ builds for `xtensa-esp32s3-none-elf` (see `.cargo/config.toml`).
 ## Features
 
 - `psram`: also register the octal PSRAM region with the global allocator.
-  Required for larger banked games; the on-chip heap (~320 KiB) fits NROM.
+  Required for larger banked games; the on-chip heap (256 KiB in `dram_seg`
+  plus 72 KiB reclaimed from the bootloader in `dram2_seg`) fits NROM.
 - `qemu`: skip the ST7789 SPI transfer and the I2S DMA transfer. For CI
   only — never on real hardware. Espressif's QEMU fork models no panel and
   no audio codec, so the transfers are stubbed; peripheral *init*, ROM

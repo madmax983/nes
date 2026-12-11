@@ -4,7 +4,9 @@
 //! the only file with pin knowledge. Swap `ST7789` for `ILI9341` here (and
 //! the geometry in `board.rs`) to retarget the panel.
 
-use embedded_graphics::pixelcolor::{IntoStorage, Rgb565};
+#[cfg(feature = "qemu")]
+use embedded_graphics::pixelcolor::IntoStorage;
+use embedded_graphics::pixelcolor::Rgb565;
 use esp_hal::{
     delay::Delay,
     gpio::{Level, Output, OutputConfig},

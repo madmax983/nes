@@ -67,6 +67,20 @@ pub const LCD_SPI_HZ: u32 = 40_000_000;
 /// buffer is a 1-pixel dummy (display is a stub), saving 123 KiB.
 #[cfg(feature = "qemu")]
 pub const HEAP_BYTES: usize = 224 * 1024;
-/// Heap for real hardware (320 KiB).
+/// Main heap for real hardware (256 KiB), a static in `dram_seg`.
+///
+/// `dram_seg` is ~334 KiB in total and also holds every other static plus
+/// the main stack, so this cannot grow much: 320 KiB overflowed it by
+/// ~14 KiB and the link failed (`cannot move location counter backwards`
+/// in esp-hal's `stack.x`). The remaining heap comes from
+/// [`DRAM2_HEAP_BYTES`].
 #[cfg(not(feature = "qemu"))]
-pub const HEAP_BYTES: usize = 320 * 1024;
+pub const HEAP_BYTES: usize = 256 * 1024;
+
+/// Second internal heap region on real hardware: the ~72 KiB `dram2_seg`
+/// (0x3FCDB700..0x3FCED710) that the second-stage bootloader uses and hands
+/// back once the app starts (esp-hal's `.dram2_uninit` section). Together
+/// with [`HEAP_BYTES`] that is 328 KiB of internal heap, a little more than
+/// the old single 320 KiB region that no longer links.
+#[cfg(not(feature = "qemu"))]
+pub const DRAM2_HEAP_BYTES: usize = 72 * 1024;
