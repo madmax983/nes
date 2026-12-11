@@ -15,6 +15,12 @@
 //! the old ones except 1-4 pixels at the left of row 0, which belong to the
 //! next frame when `StepFrame` stops a few dots past the frame boundary, and
 //! that overshoot follows the instruction alignment.
+//!
+//! Re-captured again for the APU frame sequencer fix (ADR 0012): it ran at
+//! twice the hardware rate (its steps were APU-cycle counts used as CPU
+//! cycles), so envelopes, length counters and sweeps clocked twice as often
+//! and the audio samples and APU state changed. Every framebuffer of all six
+//! scenarios is identical before and after.
 
 use nes_core::{Button, Command, NesCore};
 use nes_test_harness::{
@@ -66,7 +72,7 @@ fn sprite_stress_rom_output_is_unchanged() {
     let mut hash = FNV_OFFSET;
     // 300 frames covers several 8x8 <-> 8x16 toggles (every 64 frames).
     run_frames(&mut core, 300, &mut hash);
-    check("sprite_stress", hash, 0x30fb_4328_d354_e21a);
+    check("sprite_stress", hash, 0xe0c6_7888_cdd2_6a9e);
 }
 
 #[test]
@@ -82,7 +88,7 @@ fn homebrew_rom_with_input_output_is_unchanged() {
         core.execute(Command::ReleaseButton(button))
             .expect("release");
     }
-    check("homebrew_input", hash, 0xb728_bb8c_39a4_4590);
+    check("homebrew_input", hash, 0xd76b_6bc3_38f6_6c42);
 }
 
 #[test]
@@ -100,7 +106,7 @@ fn sprite_stress_save_state_round_trip_is_unchanged() {
     core.execute(Command::StepScanline).expect("scanline");
     core.load_state(&snapshot);
     run_frames(&mut core, 60, &mut hash);
-    check("sprite_stress_save_state", hash, 0xa20d_b65d_fe65_2e32);
+    check("sprite_stress_save_state", hash, 0x6025_9552_eb99_04e9);
 }
 
 /// Per-mapper golden hashes for the IRQ stress ROMs: 300 frames (several
@@ -144,7 +150,7 @@ fn mmc3_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_mmc3",
         mapper_irq_hash(IrqMapper::Mmc3),
-        0xbf23_5fa3_a701_3c2e,
+        0xea24_d902_6651_885e,
     );
 }
 
@@ -153,7 +159,7 @@ fn fme7_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_fme7",
         mapper_irq_hash(IrqMapper::Fme7),
-        0xd37a_9d1b_22a1_83d2,
+        0xba0b_5b57_afb2_6f82,
     );
 }
 
@@ -162,6 +168,6 @@ fn mmc5_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_mmc5",
         mapper_irq_hash(IrqMapper::Mmc5),
-        0xf857_4507_795c_f70c,
+        0xab27_97f5_58a4_bc80,
     );
 }

@@ -148,7 +148,7 @@ fn mixed_audio_output_is_bit_stable() {
     );
     assert_eq!(
         hash_samples(&all),
-        0x98cd_cec8_9c71_b967,
+        0x6b37_f43b_35bf_514b,
         "mixed APU output changed"
     );
 }
@@ -180,7 +180,7 @@ fn state_hash_is_stable_for_video_scenario() {
     }
     assert_eq!(
         core.state_hash(),
-        0x5c7f_cad9_6b97_d947,
+        0x5c7f_cad9_6b97_c6c7,
         "core state hash changed"
     );
 }

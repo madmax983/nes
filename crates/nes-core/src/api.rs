@@ -1716,9 +1716,9 @@ impl NesCore {
         let irq_may_be_taken = !i_before || matches!(opcode, 0x28 | 0x40 | 0x58 | 0x78);
         let registers = self.cpu.registers();
         // The CPU runs the whole instruction against the register image taken
-        // above, then the hardware catches up cycle by cycle. A `$2002` read
-        // that the hardware shows should have seen another value re-runs the
-        // instruction from the same registers with that value pinned to its
+        // above, then the hardware catches up cycle by cycle. A `$2002` or
+        // `$4015` read that the hardware shows should have seen another value
+        // re-runs the instruction from the same registers with that value pinned to its
         // bus cycle; the replay resumes at that cycle, as nothing before it
         // changes (see `nes-proof/src/status_read_rerun.rs`).
         let mut resume_cycle = 1_u8;
@@ -2328,8 +2328,9 @@ impl NesCore {
     /// instruction's next-to-last cycle. With `poll_irq` false (the IRQ
     /// cannot be taken) the IRQ sample reads `false`.
     ///
-    /// Stops with [`ReplayOutcome::Rerun`] at a `$2002` read whose value
-    /// differs from `PPUSTATUS` on that cycle, before that cycle's side
+    /// Stops with [`ReplayOutcome::Rerun`] at a `$2002` or `$4015` read
+    /// whose value differs from the register on that cycle (see
+    /// [`Self::cycle_exact_register`]), before that cycle's side
     /// effects: the hardware has then run exactly `bus_cycle - 1` cycles.
     fn replay_cpu_bus_side_effects(
         &mut self,
@@ -2392,14 +2393,14 @@ impl NesCore {
                 // The override can only name cycles up to the longest
                 // instruction; past that (never on a 6502) keep the old value
                 // rather than re-run forever.
-                if read.addr == 0x2002 && cycle <= MAX_READ_OVERRIDE_CYCLE {
-                    let status = self.ppu.status();
-                    if status != read.value {
-                        return ReplayOutcome::Rerun {
-                            bus_cycle: cycle,
-                            value: status,
-                        };
-                    }
+                if cycle <= MAX_READ_OVERRIDE_CYCLE
+                    && let Some(live) = self.cycle_exact_register(read.addr)
+                    && live != read.value
+                {
+                    return ReplayOutcome::Rerun {
+                        bus_cycle: cycle,
+                        value: live,
+                    };
                 }
                 self.apply_cpu_read_side_effect(read.addr);
                 read_index += 1;
@@ -2667,6 +2668,19 @@ impl NesCore {
             .write_byte(0x4016, self.ports.controller_port_sample(Player::One));
         self.cpu
             .write_byte(0x4017, self.ports.controller_port_sample(Player::Two));
+    }
+
+    /// The value on this cycle of a status register whose reads must be
+    /// timed to their bus cycle: `PPUSTATUS` (vblank, sprite 0, overflow)
+    /// and the APU status (`$4015`: frame IRQ, length counters, DMC), which
+    /// change on hardware cycles inside an instruction. `None` for every
+    /// other address, whose image value from the instruction start stands.
+    fn cycle_exact_register(&self, addr: u16) -> Option<u8> {
+        match addr {
+            0x2002 => Some(self.ppu.status()),
+            0x4015 => Some(self.apu.peek_status()),
+            _ => None,
+        }
     }
 
     fn apply_cpu_read_side_effect(&mut self, addr: u16) {
@@ -3156,6 +3170,35 @@ mod tests {
         assert_eq!(core.cpu.a() & 0x80, 0x80, "flag seen on the read cycle");
         assert_eq!(core.ppu.status() & 0x80, 0, "and cleared by the read");
         assert_eq!(core.cpu_pc(), 0x8003, "NMI cancelled by the race");
+    }
+
+    /// `LDA $4015` with the frame sequencer parked `before` CPU cycles
+    /// ahead of the instruction start relative to the first IRQ-flag cycle.
+    fn apu_status_read_with_flag_rising_after(cycles: u16) -> u8 {
+        let mut core = nrom_core_at(&[0xAD, 0x15, 0x40], 0, 0);
+        while core.apu.total_cycles() < 7 {
+            let _ = core.apu.step_cpu_cycle(false);
+        }
+        // Power-on is 4-step mode with the IRQ enabled; run the sequencer
+        // up to `cycles` cycles before the flag rises.
+        let mut apu = core.apu.clone();
+        while !apu.irq_pending() {
+            let _ = apu.step_cpu_cycle(false);
+        }
+        let rise = apu.total_cycles();
+        while core.apu.total_cycles() + u64::from(cycles) < rise {
+            let _ = core.apu.step_cpu_cycle(false);
+        }
+        core.execute(Command::StepCpu).expect("LDA");
+        core.cpu.a()
+    }
+
+    #[test]
+    fn apu_status_read_sees_the_frame_irq_raised_during_the_instruction() {
+        // The read is on the 4th cycle: it sees a flag raised by the 3rd
+        // cycle's APU step, which the instruction-start image missed.
+        assert_eq!(apu_status_read_with_flag_rising_after(3) & 0x40, 0x40);
+        assert_eq!(apu_status_read_with_flag_rising_after(4) & 0x40, 0);
     }
 
     #[test]

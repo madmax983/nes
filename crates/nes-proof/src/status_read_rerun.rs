@@ -1,4 +1,5 @@
-//! Cycle-exact `$2002` reads by re-running an instruction (issue #1531).
+//! Cycle-exact `$2002` and `$4015` reads by re-running an instruction
+//! (issue #1531, ADR 0011; `$4015` since ADR 0012).
 //!
 //! `NesCore::step_single_instruction` runs the CPU over the whole
 //! instruction against a register image taken at its start, then

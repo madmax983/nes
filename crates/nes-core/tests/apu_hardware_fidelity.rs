@@ -7,7 +7,7 @@ fn frame_irq_clears_on_status_read() {
     let mut core = NesCore::new();
     core.load_cpu_bytes(0xC000, &LOOP_STREAM);
 
-    while !core.apu_irq_pending() && core.apu_total_cycles() < 20_000 {
+    while !core.apu_irq_pending() && core.apu_total_cycles() < 40_000 {
         core.execute(Command::StepCpu).unwrap();
     }
 
@@ -21,10 +21,16 @@ fn frame_irq_clears_on_status_read() {
 }
 
 #[test]
-fn mode5_write_clocks_quarter_and_half_immediately() {
+fn mode5_write_clocks_quarter_and_half_after_the_write_delay() {
     let mut core = NesCore::new();
+    core.load_cpu_bytes(0xC000, &LOOP_STREAM);
     core.write_cpu_bus(0x4017, 0x80); // mode 5, IRQ enabled flag irrelevant in mode 5
 
+    // The sequencer restarts 3-4 CPU cycles after the write, and 5-step
+    // mode clocks every unit as it does.
+    assert_eq!(core.apu_quarter_frame_ticks(), 0);
+    core.execute(Command::StepCpu).unwrap(); // NOP: 2 cycles
+    core.execute(Command::StepCpu).unwrap(); // JMP: 3 cycles
     assert_eq!(core.apu_quarter_frame_ticks(), 1);
     assert_eq!(core.apu_half_frame_ticks(), 1);
     assert!(!core.apu_irq_pending());

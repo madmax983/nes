@@ -69,7 +69,9 @@ fn apu_frame_sequencer_ticks_on_hardware_cycle_boundaries() {
     let mut core = NesCore::new();
     core.load_cpu_bytes(0xC000, &LOOP_STREAM);
 
-    while core.apu_total_cycles() < 14_916 {
+    // The 4-step sequence is 29,830 CPU cycles (the quarter-frame clocks
+    // at 7,457 / 14,913 / 22,371 / 29,829 and the IRQ flag from 29,828).
+    while core.apu_total_cycles() < 29_830 {
         core.execute(Command::StepCpu).unwrap();
     }
 
