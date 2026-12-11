@@ -635,7 +635,7 @@ impl Cpu {
             0x11 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("ORA (${zp:02X}),Y"));
@@ -668,7 +668,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -683,7 +683,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -698,7 +698,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let next = self.asl_value(value);
                 let trace = self.maybe_trace(
@@ -804,7 +804,7 @@ impl Cpu {
                     0xB3 => {
                         let zp = self.read(snapshot.pc.wrapping_add(1));
                         let base = self.read_u16_zp(zp);
-                        let addr = base.wrapping_add(self.y as u16);
+                        let addr = self.indexed_addr(opcode, base, self.y);
                         let trace = self.maybe_trace(
                             snapshot,
                             &[opcode, zp],
@@ -826,7 +826,7 @@ impl Cpu {
                         let low = self.read(snapshot.pc.wrapping_add(1));
                         let high = self.read(snapshot.pc.wrapping_add(2));
                         let base = u16::from_le_bytes([low, high]);
-                        let addr = base.wrapping_add(self.y as u16);
+                        let addr = self.indexed_addr(opcode, base, self.y);
                         let trace = self.maybe_trace(
                             snapshot,
                             &[opcode, low, high],
@@ -944,7 +944,7 @@ impl Cpu {
             0x31 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("AND (${zp:02X}),Y"));
@@ -966,7 +966,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -981,7 +981,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1046,7 +1046,7 @@ impl Cpu {
             0x51 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("EOR (${zp:02X}),Y"));
@@ -1068,7 +1068,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1083,7 +1083,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1352,7 +1352,7 @@ impl Cpu {
             0x71 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("ADC (${zp:02X}),Y"));
@@ -1380,7 +1380,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1395,7 +1395,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1512,7 +1512,7 @@ impl Cpu {
             0x91 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("STA (${zp:02X}),Y"));
                 self.write_and_track(addr, self.a);
@@ -1579,7 +1579,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let trace = self.maybe_trace(
                     snapshot,
                     &[opcode, low, high],
@@ -1599,7 +1599,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let trace = self.maybe_trace(
                     snapshot,
                     &[opcode, low, high],
@@ -1613,7 +1613,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let next = self.lsr_value(value);
                 let trace = self.maybe_trace(
@@ -1629,7 +1629,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let next = self.rol_value(value);
                 let trace = self.maybe_trace(
@@ -1656,7 +1656,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let next = self.ror_value(value);
                 let trace = self.maybe_trace(
@@ -1802,7 +1802,8 @@ impl Cpu {
                     0x9E => self.store_and_high(base, index, self.x),
                     0x9F => self.store_and_high(base, index, self.a & self.x),
                     _ => {
-                        let value = self.read(base.wrapping_add(u16::from(index))) & self.sp;
+                        let addr = self.indexed_addr(opcode, base, index);
+                        let value = self.read(addr) & self.sp;
                         self.a = value;
                         self.x = value;
                         self.sp = value;
@@ -1886,7 +1887,7 @@ impl Cpu {
             0xB1 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("LDA (${zp:02X}),Y"));
@@ -1932,7 +1933,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1948,7 +1949,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let trace = self.maybe_trace(
                     snapshot,
                     &[opcode, low, high],
@@ -1963,7 +1964,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -1979,7 +1980,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2115,7 +2116,7 @@ impl Cpu {
             0xD1 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("CMP (${zp:02X}),Y"));
@@ -2154,7 +2155,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2169,7 +2170,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2184,7 +2185,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr).wrapping_sub(1);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2330,7 +2331,7 @@ impl Cpu {
             0xF1 => {
                 let zp = self.read(snapshot.pc.wrapping_add(1));
                 let base = self.read_u16_zp(zp);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace =
                     self.maybe_trace(snapshot, &[opcode, zp], format_args!("SBC (${zp:02X}),Y"));
@@ -2363,7 +2364,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.y as u16);
+                let addr = self.indexed_addr(opcode, base, self.y);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2393,7 +2394,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr).wrapping_add(1);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2409,7 +2410,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let value = self.read(addr);
                 let trace = self.maybe_trace(
                     snapshot,
@@ -2547,7 +2548,7 @@ impl Cpu {
                 let low = self.read(snapshot.pc.wrapping_add(1));
                 let high = self.read(snapshot.pc.wrapping_add(2));
                 let base = u16::from_le_bytes([low, high]);
-                let addr = base.wrapping_add(self.x as u16);
+                let addr = self.indexed_addr(opcode, base, self.x);
                 let _ = self.read(addr);
                 let trace = self.maybe_trace(snapshot, &[opcode, low, high], format_args!("NOP"));
                 self.pc = self.pc.wrapping_add(3);
@@ -2580,7 +2581,7 @@ impl Cpu {
         // to record for other mappers, which ignore the side effect.
         if !matches!(
             resolved,
-            0x2002 | 0x2007 | 0x4015 | 0x4016 | 0x4017 | 0x5204
+            0x2002 | 0x2004 | 0x2007 | 0x4015 | 0x4016 | 0x4017 | 0x5204
         ) {
             let value = self.memory[resolved as usize];
             let _ = self.observe_bus_access(resolved, value, CpuBusAccessKind::Read);
@@ -2642,11 +2643,35 @@ impl Cpu {
         }
     }
 
+    /// `base + index` for an indexed (`abs,X`, `abs,Y`, `(zp),Y`) access by
+    /// `opcode`, issuing the 6502's dummy read on the way: the CPU first
+    /// reads `base + index` without the carry into the high byte. A read
+    /// instruction does so only when the index crosses a page (the extra
+    /// cycle); stores and read-modify-writes always do. The dummy read is a
+    /// real bus read, so on `$2007` (`STA $2000,Y` with `Y = 7`) it has the
+    /// register's side effects (blargg `ppu_read_buffer` test 35).
+    fn indexed_addr(&self, opcode: u8, base: u16, index: u8) -> u16 {
+        let addr = base.wrapping_add(u16::from(index));
+        let read_opcode = Self::abs_x_page_penalty_opcode(opcode)
+            || Self::abs_y_page_penalty_opcode(opcode)
+            || Self::indirect_y_page_penalty_opcode(opcode);
+        if !read_opcode || page_crossed(base, addr) {
+            self.dummy_read_uncorrected(base, addr);
+        }
+        addr
+    }
+
+    /// Reads `addr` with the high byte of `base` (no page carry).
+    fn dummy_read_uncorrected(&self, base: u16, addr: u16) {
+        let _ = self.read((base & 0xFF00) | (addr & 0x00FF));
+    }
+
     /// The SHA/SHX/SHY/TAS store: writes `value & (H + 1)`, where `H` is
     /// the high byte of `base`, to `base + index`; when the index crosses a
     /// page the stored value also replaces the address's high byte.
     fn store_and_high(&mut self, base: u16, index: u8, value: u8) {
         let addr = base.wrapping_add(u16::from(index));
+        self.dummy_read_uncorrected(base, addr);
         let stored = value & ((base >> 8) as u8).wrapping_add(1);
         let addr = if page_crossed(base, addr) {
             (u16::from(stored) << 8) | (addr & 0x00FF)

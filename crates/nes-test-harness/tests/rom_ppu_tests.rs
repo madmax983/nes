@@ -5,16 +5,42 @@
 //! - blargg's `ppu_vbl_nmi`: the vblank flag and NMI to the PPU dot, as seen
 //!   through cycle-exact `$2002` reads, `$2000` writes and the CPU's NMI
 //!   poll, plus the odd-frame skipped dot (issue #1531, ADR 0011).
+//! - blargg's `ppu_open_bus`: the PPU I/O latch and its decay (ADR 0014).
+//! - Bisqwit's `test_ppu_read_buffer`: the `$2007` read buffer, palette
+//!   and nametable mirroring, open bus, OAM DMA from the PPU registers and
+//!   the CPU's dummy reads (ADR 0014).
 
 use std::path::PathBuf;
 
-use nes_test_harness::blargg::assert_blargg_passes;
+use nes_test_harness::blargg::{assert_blargg_passes, assert_blargg_passes_within};
 
-fn ppu_vbl_nmi(name: &str) -> Vec<u8> {
+fn ppu_rom(dir: &str, name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../roms/ppu-tests/blargg_ppu_vbl_nmi")
+        .join("../../roms/ppu-tests")
+        .join(dir)
         .join(format!("{name}.nes"));
     std::fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+}
+
+fn ppu_vbl_nmi(name: &str) -> Vec<u8> {
+    ppu_rom("blargg_ppu_vbl_nmi", name)
+}
+
+#[test]
+fn ppu_open_bus() {
+    assert_blargg_passes(
+        "ppu_open_bus",
+        &ppu_rom("blargg_ppu_open_bus", "ppu_open_bus"),
+    );
+}
+
+#[test]
+fn ppu_read_buffer() {
+    assert_blargg_passes_within(
+        "test_ppu_read_buffer",
+        &ppu_rom("bisqwit_ppu_read_buffer", "test_ppu_read_buffer"),
+        2_000,
+    );
 }
 
 macro_rules! ppu_vbl_nmi_tests {

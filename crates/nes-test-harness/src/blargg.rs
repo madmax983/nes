@@ -18,9 +18,21 @@ pub const BLARGG_MAX_FRAMES: u32 = 1_200;
 /// reported within [`BLARGG_MAX_FRAMES`] frames.
 #[must_use]
 pub fn run_blargg(rom: &[u8]) -> (u8, String) {
+    run_blargg_within(rom, BLARGG_MAX_FRAMES)
+}
+
+/// [`run_blargg`] with a frame budget of `max_frames`, for the few test
+/// ROMs that run longer than [`BLARGG_MAX_FRAMES`] (Bisqwit's
+/// `test_ppu_read_buffer` takes about 1,300 frames).
+///
+/// # Panics
+///
+/// As [`run_blargg`], with `max_frames` as the limit.
+#[must_use]
+pub fn run_blargg_within(rom: &[u8], max_frames: u32) -> (u8, String) {
     let mut core = NesCore::new();
     core.load_ines_rom(rom).expect("ROM should load");
-    for _ in 0..BLARGG_MAX_FRAMES {
+    for _ in 0..max_frames {
         core.execute(Command::StepFrame).expect("frame should step");
         let signature = [0x6001, 0x6002, 0x6003].map(|addr| core.read_memory(addr));
         let status = core.read_memory(0x6000);
@@ -29,7 +41,7 @@ pub fn run_blargg(rom: &[u8]) -> (u8, String) {
         }
     }
     panic!(
-        "no result after {BLARGG_MAX_FRAMES} frames; status {:#04X}, text: {}",
+        "no result after {max_frames} frames; status {:#04X}, text: {}",
         core.read_memory(0x6000),
         blargg_text(&core)
     );
@@ -53,5 +65,15 @@ pub fn blargg_text(core: &NesCore) -> String {
 /// [`run_blargg`] does.
 pub fn assert_blargg_passes(name: &str, rom: &[u8]) {
     let (status, text) = run_blargg(rom);
+    assert_eq!(status, 0, "{name} failed (code {status}): {text}");
+}
+
+/// [`assert_blargg_passes`] with a frame budget of `max_frames`.
+///
+/// # Panics
+///
+/// As [`assert_blargg_passes`].
+pub fn assert_blargg_passes_within(name: &str, rom: &[u8], max_frames: u32) {
+    let (status, text) = run_blargg_within(rom, max_frames);
     assert_eq!(status, 0, "{name} failed (code {status}): {text}");
 }

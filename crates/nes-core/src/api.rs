@@ -2449,7 +2449,7 @@ impl NesCore {
                         value: live,
                     };
                 }
-                self.apply_cpu_read_side_effect(read.addr);
+                self.apply_cpu_read_side_effect(read.addr, read.value);
                 read_index += 1;
             }
 
@@ -2478,7 +2478,8 @@ impl NesCore {
         self.advance_hardware_cycles(pending_cycles);
 
         while read_index < mmio_reads.len() {
-            self.apply_cpu_read_side_effect(mmio_reads[read_index].addr);
+            let read = mmio_reads[read_index];
+            self.apply_cpu_read_side_effect(read.addr, read.value);
             read_index += 1;
         }
         while write_index < writes.len() {
@@ -2704,13 +2705,10 @@ impl NesCore {
     }
 
     fn sync_ppu_register_image(&mut self) {
-        self.cpu.write_byte(0x2000, self.ppu.ctrl());
-        self.cpu.write_byte(0x2001, self.ppu.mask());
-        self.cpu.write_byte(0x2002, self.ppu.status());
-        self.cpu
-            .write_byte(0x2004, self.ppu.peek_oam_data_for_cpu_read());
-        self.cpu
-            .write_byte(0x2007, self.ppu.peek_data_for_cpu_read());
+        for register in 0x2000..=0x2007 {
+            self.cpu
+                .write_byte(register, self.ppu.cpu_read_value(register));
+        }
         self.cpu.write_byte(0x4015, self.apu.peek_status());
         self.cpu
             .write_byte(0x4016, self.ports.controller_port_sample(Player::One));
@@ -2725,13 +2723,16 @@ impl NesCore {
     /// other address, whose image value from the instruction start stands.
     fn cycle_exact_register(&self, addr: u16) -> Option<u8> {
         match addr {
-            0x2002 => Some(self.ppu.status()),
+            0x2002 => Some(self.ppu.cpu_read_value(0x2002)),
             0x4015 => Some(self.apu.peek_status()),
             _ => None,
         }
     }
 
-    fn apply_cpu_read_side_effect(&mut self, addr: u16) {
+    fn apply_cpu_read_side_effect(&mut self, addr: u16, value: u8) {
+        if matches!(addr, 0x2002 | 0x2004 | 0x2007) {
+            self.ppu.on_register_read(addr, value);
+        }
         match addr {
             0x2002 => self.ppu.on_status_read(),
             0x2007 => {
@@ -2949,8 +2950,20 @@ impl NesCore {
     fn run_oam_dma(&mut self, page: u8) {
         let mut bytes = [0_u8; 256];
         let base = u16::from(page) << 8;
-        for (offset, slot) in bytes.iter_mut().enumerate() {
-            *slot = self.cpu.read_byte(base.wrapping_add(offset as u16));
+        if (0x20..0x40).contains(&page) {
+            // A page in the PPU register mirrors reads the registers, side
+            // effects included: each `$2007` read steps the VRAM address and
+            // read buffer (blargg `ppu_read_buffer`).
+            for (offset, slot) in bytes.iter_mut().enumerate() {
+                let register = 0x2000 | (offset as u16 & 7);
+                let value = self.ppu.cpu_read_value(register);
+                self.apply_cpu_read_side_effect(register, value);
+                *slot = value;
+            }
+        } else {
+            for (offset, slot) in bytes.iter_mut().enumerate() {
+                *slot = self.cpu.read_byte(base.wrapping_add(offset as u16));
+            }
         }
         self.ppu.dma_oam(&bytes);
 
@@ -3299,6 +3312,26 @@ mod tests {
             NesCore::interrupt_poll_cycle(0x00, 7),
             INTERRUPT_HIJACK_CYCLE
         );
+    }
+
+    #[test]
+    fn oam_dma_from_the_ppu_registers_reads_them_with_side_effects() {
+        // LDA #$20 ; STA $4014 with the VRAM address at $2000: the 256 DMA
+        // reads hit $2000-$2007 mirrors, so $2007 is read 32 times.
+        let mut core = nrom_core_at(&[0xA9, 0x20, 0x8D, 0x14, 0x40], 0, 0);
+        core.ppu.write_register(0x2006, 0x20);
+        core.ppu.write_register(0x2006, 0x00);
+        for value in 0..40_u8 {
+            core.ppu.write_register(0x2007, value);
+        }
+        core.ppu.write_register(0x2006, 0x20);
+        core.ppu.write_register(0x2006, 0x00);
+        core.execute(Command::StepCpu).expect("LDA");
+        core.execute(Command::StepCpu).expect("STA $4014");
+        assert_eq!(core.ppu.vram_addr() & 0x3FFF, 0x2000 + 32);
+        // Byte 7 of each 8 came from $2007: the read buffer, one behind.
+        assert_eq!(core.ppu_oam_byte(15), 0, "second $2007 read: $2000");
+        assert_eq!(core.ppu_oam_byte(23), 1);
     }
 
     #[test]
