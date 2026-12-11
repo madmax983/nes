@@ -230,9 +230,7 @@ fn run_qemu(qemu: &Path, flash: &Path, log: &Path, timeout: Duration) -> Result<
 }
 
 fn read_log(log: &Path) -> String {
-    std::fs::read(log)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
+    std::fs::read(log).map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A [`FLASH_SIZE`] image: `app` at offset 0, erased (0xFF) bytes after it.

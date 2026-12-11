@@ -181,8 +181,7 @@ fn check(verus: &Path) -> Result<()> {
     for file in &files {
         let name = file
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         let ok = gha::group(&format!("[verus] {name}"), || {
             sh::cmd(verus).arg(file).success()
         })?;
@@ -251,7 +250,7 @@ mod tests {
     #[test]
     fn repository_has_proof_files() -> Result<()> {
         let files = proof_files(&repo::root().join("crates/nes-proof/src"))?;
-        assert!(!files.is_empty());
+        assert_ne!(files, Vec::<PathBuf>::new());
         Ok(())
     }
 
