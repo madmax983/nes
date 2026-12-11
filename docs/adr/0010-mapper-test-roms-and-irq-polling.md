@@ -104,6 +104,9 @@ come back. The sprite stress, save-state and homebrew hashes do not change.
 
 ## Not fixed: `mmc3_test_2` 4-scanline_timing
 
+*Fixed later by ADR 0011 (cycle-exact `$2002` reads and the interrupt poll
+point); the test now runs in CI.*
+
 The test reads `$2002` to find the dot where the IRQ fires. This core runs
 a CPU instruction and then catches the PPU up, so a `$2002` read sees the
 PPU as it was at the start of the instruction. blargg `ppu_vbl_nmi` 02 and

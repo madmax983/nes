@@ -5,5 +5,6 @@ mod engine;
 pub mod status;
 
 pub use engine::{
-    Cpu, CpuBusAccess, CpuBusAccessKind, CpuError, CpuMmioRead, CpuPrgWrite, CpuSnapshot, CpuWrite,
+    Cpu, CpuBusAccess, CpuBusAccessKind, CpuError, CpuMmioRead, CpuPrgWrite, CpuRegisters,
+    CpuSnapshot, CpuWrite, MAX_READ_OVERRIDE_CYCLE,
 };

@@ -14,22 +14,19 @@ or local ROM paths are needed.
 
 | ROM | Status |
 |---|---|
-| `mmc3_test_2` 1-clocking, 2-details, 3-A12_clocking, 5-MMC3 | Pass |
+| `mmc3_test_2` 1-clocking, 2-details, 3-A12_clocking, 4-scanline_timing, 5-MMC3 | Pass |
 | `mmc3_test_2` 6-MMC3_alt | Passes when loaded as NES 2.0 mapper 4 submapper 4 (MMC3A). The test checks that the default MMC3 fails it and that the MMC3A board fails 5-MMC3, as on hardware. |
-| `mmc3_test_2` 4-scanline_timing | `#[ignore]`d, see below |
 | Holy Mapperel | Pass on 26 boards (mappers 0, 1, 2, 3, 4, 7, 9, 10, 11, 66, 69 in the sizes upstream ships) |
 | `mmc5test_v2` | Pass: all 4 bank orders in 8x8 and 8x16 sprite mode |
 | `mmc5exram` | Pass: raster bars move and the self-test table matches |
 
-### Why 4-scanline_timing is ignored
+### 4-scanline_timing
 
 The test reads `$2002` in a loop to find the exact PPU dot where the MMC3
-IRQ fires. This core runs a whole CPU instruction and then catches the PPU
-up, so a `$2002` read sees the PPU as it was when the instruction started,
-up to 3 dots off. The same gap fails blargg `ppu_vbl_nmi` tests 02, 04 to
-08 and 10. Fixing it means syncing the PPU before each CPU read of `$2000-$3FFF`,
-which is a CPU/PPU timing change, not a mapper fix. Tracked in
-[#1531](https://github.com/madmax983/nes/issues/1531).
+IRQ fires, so it needs `$2002` reads timed to their CPU cycle and the CPU's
+interrupt poll on the right dot. It was `#[ignore]`d until
+[#1531](https://github.com/madmax983/nes/issues/1531) (ADR 0011); blargg
+`ppu_vbl_nmi`, which checks the same timing, is in `roms/ppu-tests/`.
 
 ### Holy Mapperel boards not tested
 

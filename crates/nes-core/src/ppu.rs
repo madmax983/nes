@@ -232,6 +232,14 @@ pub struct PpuSnapshot {
     pub frame_counter: u64,
     /// NMI edge latch.
     pub nmi_pending: bool,
+    /// A `$2002` read one dot before the vblank edge cancelled this frame's
+    /// flag and NMI (see [`Ppu::on_status_read`]).
+    #[serde(default)]
+    pub vblank_suppressed: bool,
+    /// `PPUMASK` before a write on the odd-frame skip dot (see
+    /// [`Ppu::write_register`]).
+    #[serde(default)]
+    pub skip_check_mask: Option<u8>,
     /// Cartridge mirroring mode.
     pub mirroring: NametableMirroring,
     /// CHR backing store.
@@ -310,6 +318,10 @@ pub struct Ppu {
     odd_frame: bool,
     frame_counter: u64,
     nmi_pending: bool,
+    vblank_suppressed: bool,
+    /// `PPUMASK` before a write that landed on the odd-frame skip dot
+    /// (261, 339): the skip decision on that dot still sees the old value.
+    skip_check_mask: Option<u8>,
     mirroring: NametableMirroring,
     chr: [u8; CHR_BYTES],
     chr_writable: bool,
@@ -545,6 +557,8 @@ impl Ppu {
             odd_frame: false,
             frame_counter: 0,
             nmi_pending: false,
+            vblank_suppressed: false,
+            skip_check_mask: None,
             mirroring: NametableMirroring::Horizontal,
             chr: [0; CHR_BYTES],
             chr_writable: true,
@@ -742,6 +756,8 @@ impl Ppu {
         self.odd_frame = false;
         self.frame_counter = 0;
         self.nmi_pending = false;
+        self.vblank_suppressed = false;
+        self.skip_check_mask = None;
         self.nametable_ram = [0; NAMETABLE_RAM_BYTES];
         self.palette_ram = [0; PALETTE_RAM_BYTES];
         self.write_toggle = false;
@@ -789,6 +805,8 @@ impl Ppu {
         self.odd_frame = snapshot.odd_frame;
         self.frame_counter = snapshot.frame_counter;
         self.nmi_pending = snapshot.nmi_pending;
+        self.vblank_suppressed = snapshot.vblank_suppressed;
+        self.skip_check_mask = snapshot.skip_check_mask;
         self.mirroring = snapshot.mirroring;
         self.chr = snapshot.chr;
         self.chr_writable = snapshot.chr_writable;
@@ -852,6 +870,8 @@ impl Ppu {
             odd_frame: self.odd_frame,
             frame_counter: self.frame_counter,
             nmi_pending: self.nmi_pending,
+            vblank_suppressed: self.vblank_suppressed,
+            skip_check_mask: self.skip_check_mask,
             mirroring: self.mirroring,
             chr: self.chr,
             chr_writable: self.chr_writable,
@@ -897,13 +917,13 @@ impl Ppu {
         if self.record_chr_fetches {
             self.chr_fetch_len = 0;
         }
-        if self.scanline == PRE_RENDER_SCANLINE
-            && self.dot == DOTS_PER_SCANLINE - 2
-            && self.odd_frame
-            && self.rendering_enabled()
-        {
-            self.skip_odd_frame_dot();
-            return;
+        if self.scanline == PRE_RENDER_SCANLINE && self.dot == DOTS_PER_SCANLINE - 2 {
+            // A `$2001` write on this very dot is not seen by the skip yet.
+            let mask = self.skip_check_mask.take().unwrap_or(self.mask);
+            if self.odd_frame && mask & RENDER_MASK_BITS != 0 {
+                self.skip_odd_frame_dot();
+                return;
+            }
         }
 
         self.dot = self.dot.saturating_add(1);
@@ -1137,9 +1157,13 @@ impl Ppu {
                 self.render_scroll_y = self.scroll_y;
                 self.render_ctrl = self.ctrl;
                 self.render_capture_valid = true;
-                self.status |= STATUS_VBLANK;
-                if self.ctrl & CTRL_NMI_ENABLE != 0 {
-                    self.nmi_pending = true;
+                if core::mem::take(&mut self.vblank_suppressed) {
+                    // A `$2002` read on the dot before cancelled the edge.
+                } else {
+                    self.status |= STATUS_VBLANK;
+                    if self.ctrl & CTRL_NMI_ENABLE != 0 {
+                        self.nmi_pending = true;
+                    }
                 }
             }
             self.apply_due_live_updates();
@@ -1151,6 +1175,12 @@ impl Ppu {
         match register {
             0x2000 => self.write_ctrl(value),
             0x2001 => {
+                if self.scanline == PRE_RENDER_SCANLINE
+                    && (DOTS_PER_SCANLINE - 3..=DOTS_PER_SCANLINE - 2).contains(&self.dot)
+                    && self.skip_check_mask.is_none()
+                {
+                    self.skip_check_mask = Some(self.mask);
+                }
                 self.mask = value;
                 self.mark_render_state_dirty();
             }
@@ -1178,8 +1208,20 @@ impl Ppu {
         self.ctrl = value;
         self.temp_addr = (self.temp_addr & !0x0C00) | (u16::from(value & 0x03) << 10);
         let nmi_after = self.ctrl & CTRL_NMI_ENABLE != 0;
-        if !nmi_before && nmi_after && self.status & STATUS_VBLANK != 0 {
+        // A write lands late in its CPU cycle, so near the vblank edges it
+        // races them like a `$2002` read: enabling NMI on the dot before the
+        // flag clears comes too late, and disabling it within two dots of the
+        // flag rising beats the CPU's NMI edge detector.
+        let flag_clearing = self.scanline == PRE_RENDER_SCANLINE && self.dot < VBLANK_EDGE_DOT;
+        if !nmi_before && nmi_after && self.status & STATUS_VBLANK != 0 && !flag_clearing {
             self.nmi_pending = true;
+        }
+        if nmi_before
+            && !nmi_after
+            && self.scanline == VBLANK_SCANLINE
+            && (VBLANK_EDGE_DOT..=VBLANK_EDGE_DOT + 1).contains(&self.dot)
+        {
+            self.nmi_pending = false;
         }
         if self.scanline < FRAME_HEIGHT as u16
             && self.dot > FRAME_WIDTH as u16
@@ -1278,8 +1320,23 @@ impl Ppu {
         self.mark_render_state_dirty();
     }
 
-    /// Applies side-effects of reading `PPUSTATUS` (`$2002`).
+    /// Applies side-effects of reading `PPUSTATUS` (`$2002`) at the current
+    /// dot: clears the vblank flag and the write toggle.
+    ///
+    /// Near the vblank edge at (241, 1) the read also races the flag, as on
+    /// hardware: a read on the dot before the edge sees the flag clear and
+    /// keeps it (and its NMI) from being set this frame; a read on the edge
+    /// dot or the one after sees it set and cancels the NMI.
     pub fn on_status_read(&mut self) {
+        if self.scanline == VBLANK_SCANLINE {
+            match self.dot {
+                0 => self.vblank_suppressed = true,
+                d if (VBLANK_EDGE_DOT..=VBLANK_EDGE_DOT + 1).contains(&d) => {
+                    self.nmi_pending = false;
+                }
+                _ => {}
+            }
+        }
         self.status &= !STATUS_VBLANK;
         self.write_toggle = false;
     }
@@ -1397,6 +1454,24 @@ impl Ppu {
     #[must_use]
     pub fn oam_byte(&self, index: u8) -> u8 {
         self.oam[index as usize]
+    }
+
+    /// Whether the NMI edge latch is set.
+    #[must_use]
+    pub const fn nmi_pending(&self) -> bool {
+        self.nmi_pending
+    }
+
+    /// Whether the vblank edge, which can raise NMI without a CPU write,
+    /// could fall within the next `cpu_cycles` CPU cycles (3 dots each).
+    #[must_use]
+    pub fn nmi_may_rise_within(&self, cpu_cycles: u8) -> bool {
+        let dots = 3 * u16::from(cpu_cycles);
+        match self.scanline {
+            VBLANK_SCANLINE => self.dot < VBLANK_EDGE_DOT,
+            s if s == VBLANK_SCANLINE - 1 => self.dot + dots >= DOTS_PER_SCANLINE,
+            _ => false,
+        }
     }
 
     /// Returns and clears pending NMI edge latch.
@@ -2682,6 +2757,130 @@ mod tests {
             FRAMEBUFFER_BLANK as usize >= NES_PALETTE_RGB.len(),
             "the blank sentinel must not collide with a real palette index"
         );
+    }
+
+    /// Steps `ppu` until it sits at `(scanline, dot)`.
+    fn step_to(ppu: &mut Ppu, scanline: u16, dot: u16) {
+        while (ppu.scanline(), ppu.dot()) != (scanline, dot) {
+            ppu.step_dot();
+        }
+    }
+
+    fn ppu_with_nmi_at(scanline: u16, dot: u16) -> Ppu {
+        let mut ppu = Ppu::new();
+        ppu.write_register(0x2000, 0x80);
+        step_to(&mut ppu, scanline, dot);
+        ppu
+    }
+
+    #[test]
+    fn status_read_one_dot_before_vblank_suppresses_flag_and_nmi() {
+        let mut ppu = ppu_with_nmi_at(241, 0);
+        assert_eq!(ppu.status() & STATUS_VBLANK, 0, "read sees the flag clear");
+        ppu.on_status_read();
+        ppu.step_dot(); // the edge (241, 1)
+        assert_eq!(ppu.status() & STATUS_VBLANK, 0, "flag never set");
+        assert!(!ppu.take_nmi_pending(), "no NMI this frame");
+        // Only that frame: the next edge sets both again.
+        step_to(&mut ppu, 0, 0);
+        step_to(&mut ppu, 241, 1);
+        assert_ne!(ppu.status() & STATUS_VBLANK, 0);
+        assert!(ppu.take_nmi_pending());
+    }
+
+    #[test]
+    fn status_read_on_or_after_the_edge_dot_reads_set_and_cancels_nmi() {
+        for dot in [1, 2] {
+            let mut ppu = ppu_with_nmi_at(241, dot);
+            assert_ne!(
+                ppu.status() & STATUS_VBLANK,
+                0,
+                "dot {dot}: read sees the flag"
+            );
+            ppu.on_status_read();
+            assert!(!ppu.take_nmi_pending(), "dot {dot}: NMI cancelled");
+        }
+        let mut ppu = ppu_with_nmi_at(241, 3);
+        ppu.on_status_read();
+        assert!(ppu.take_nmi_pending(), "dot 3: too late to cancel");
+    }
+
+    #[test]
+    fn suppression_survives_a_snapshot_round_trip() {
+        let mut ppu = ppu_with_nmi_at(241, 0);
+        ppu.on_status_read();
+        let mut restored = Ppu::new();
+        restored.restore(ppu.snapshot());
+        restored.step_dot();
+        assert_eq!(restored.status() & STATUS_VBLANK, 0);
+        assert!(!restored.take_nmi_pending());
+    }
+
+    #[test]
+    fn enabling_nmi_on_the_dot_before_vblank_clears_is_too_late() {
+        let mut ppu = Ppu::new();
+        step_to(&mut ppu, 260, 340);
+        ppu.write_register(0x2000, 0x80);
+        assert!(ppu.take_nmi_pending(), "flag still set: immediate NMI");
+
+        let mut ppu = Ppu::new();
+        step_to(&mut ppu, 261, 0);
+        assert_ne!(
+            ppu.status() & STATUS_VBLANK,
+            0,
+            "flag reads set on this dot"
+        );
+        ppu.write_register(0x2000, 0x80);
+        assert!(
+            !ppu.take_nmi_pending(),
+            "flag clears before the enable lands"
+        );
+    }
+
+    #[test]
+    fn disabling_nmi_within_two_dots_of_vblank_cancels_it() {
+        for (dot, cancelled) in [(1, true), (2, true), (3, false)] {
+            let mut ppu = ppu_with_nmi_at(241, dot);
+            ppu.write_register(0x2000, 0x00);
+            assert_eq!(!ppu.take_nmi_pending(), cancelled, "disable at dot {dot}");
+        }
+    }
+
+    #[test]
+    fn mask_write_on_the_last_two_dots_before_the_skip_is_not_seen() {
+        // (enable dot, frame is short): the skip on an odd frame reads the
+        // mask as it was at (261, 337).
+        for (dot, skips) in [(337, true), (338, false), (339, false)] {
+            let mut ppu = Ppu::new();
+            step_to(&mut ppu, 260, 0);
+            if !ppu.odd_frame {
+                step_to(&mut ppu, 0, 0);
+                step_to(&mut ppu, 260, 0);
+            }
+            assert!(ppu.odd_frame);
+            step_to(&mut ppu, 261, dot);
+            ppu.write_register(0x2001, 0x08);
+            step_to(&mut ppu, 261, 339);
+            ppu.step_dot();
+            assert_eq!(
+                (ppu.scanline(), ppu.dot()) == (0, 0),
+                skips,
+                "BG enabled at dot {dot}"
+            );
+        }
+        // Disabling is symmetric: too late on dot 338 still skips.
+        let mut ppu = Ppu::new();
+        ppu.write_register(0x2001, 0x08);
+        step_to(&mut ppu, 260, 0);
+        if !ppu.odd_frame {
+            step_to(&mut ppu, 0, 0);
+            step_to(&mut ppu, 260, 0);
+        }
+        step_to(&mut ppu, 261, 338);
+        ppu.write_register(0x2001, 0x00);
+        step_to(&mut ppu, 261, 339);
+        ppu.step_dot();
+        assert_eq!((ppu.scanline(), ppu.dot()), (0, 0));
     }
 
     #[test]

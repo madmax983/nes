@@ -6,6 +6,15 @@
 //! cycle fails here. If a deliberate accuracy fix changes output, re-capture
 //! with `NES_PRINT_GOLDEN=1 cargo test -p nes-test-harness --test hot_loop_golden -- --nocapture`
 //! and say why in the commit.
+//!
+//! Re-captured for cycle-exact `$2002` reads and interrupt polling (issue
+//! #1531, ADR 0011). The homebrew and sprite stress ROMs wait for vblank
+//! with `bit $2002` loops at boot; the old core could clear a flag set during
+//! the reading instruction without the CPU seeing it, missing a frame, so
+//! both now boot 1 and 2 frames sooner. After that shift their frames match
+//! the old ones except 1-4 pixels at the left of row 0, which belong to the
+//! next frame when `StepFrame` stops a few dots past the frame boundary, and
+//! that overshoot follows the instruction alignment.
 
 use nes_core::{Button, Command, NesCore};
 use nes_test_harness::{
@@ -57,7 +66,7 @@ fn sprite_stress_rom_output_is_unchanged() {
     let mut hash = FNV_OFFSET;
     // 300 frames covers several 8x8 <-> 8x16 toggles (every 64 frames).
     run_frames(&mut core, 300, &mut hash);
-    check("sprite_stress", hash, 0xf244_86b7_338a_45c5);
+    check("sprite_stress", hash, 0x30fb_4328_d354_e21a);
 }
 
 #[test]
@@ -73,7 +82,7 @@ fn homebrew_rom_with_input_output_is_unchanged() {
         core.execute(Command::ReleaseButton(button))
             .expect("release");
     }
-    check("homebrew_input", hash, 0xc682_5c7e_9fe3_6d64);
+    check("homebrew_input", hash, 0xb728_bb8c_39a4_4590);
 }
 
 #[test]
@@ -91,7 +100,7 @@ fn sprite_stress_save_state_round_trip_is_unchanged() {
     core.execute(Command::StepScanline).expect("scanline");
     core.load_state(&snapshot);
     run_frames(&mut core, 60, &mut hash);
-    check("sprite_stress_save_state", hash, 0x34c1_340a_0f3a_a36a);
+    check("sprite_stress_save_state", hash, 0xa20d_b65d_fe65_2e32);
 }
 
 /// Per-mapper golden hashes for the IRQ stress ROMs: 300 frames (several
@@ -105,6 +114,12 @@ fn sprite_stress_save_state_round_trip_is_unchanged() {
 /// delaying their `I` change by one instruction (all three ROMs), and MMC3
 /// A12 now follows the CPU's `$2006`/`$2007` address outside rendering, so
 /// the ROM's `$3F00` palette upload clocks the counter (MMC3).
+///
+/// Re-captured again for #1531 (ADR 0011): the 6502 now samples IRQ and
+/// NMI one dot into the next-to-last cycle instead of at its end, so an IRQ
+/// raised in the last two dots of that cycle is taken one instruction later
+/// (blargg `mmc3_test_2` 4-scanline_timing pins this to the dot), which
+/// moves the handlers' mid-frame scroll and CHR writes.
 fn mapper_irq_hash(mapper: IrqMapper) -> u64 {
     let rom = build_mapper_irq_stress_rom(mapper).expect("IRQ stress ROM should build");
     let mut core = NesCore::new();
@@ -129,7 +144,7 @@ fn mmc3_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_mmc3",
         mapper_irq_hash(IrqMapper::Mmc3),
-        0x4455_4f35_31de_bbfc,
+        0xbf23_5fa3_a701_3c2e,
     );
 }
 
@@ -138,7 +153,7 @@ fn fme7_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_fme7",
         mapper_irq_hash(IrqMapper::Fme7),
-        0x5cb3_ecb0_64cc_2541,
+        0xd37a_9d1b_22a1_83d2,
     );
 }
 
@@ -147,6 +162,6 @@ fn mmc5_irq_stress_output_is_unchanged() {
     check(
         "irq_stress_mmc5",
         mapper_irq_hash(IrqMapper::Mmc5),
-        0xc8ac_9bba_8113_07fb,
+        0xf857_4507_795c_f70c,
     );
 }
