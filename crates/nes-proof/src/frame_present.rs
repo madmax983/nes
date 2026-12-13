@@ -45,12 +45,12 @@ pub fn capture(l: &mut Latch, counter: u64) -> (copied: bool)
     requires
         latch_inv(*old(l)),
     ensures
-        latch_inv(*l),
-        l.seen == counter,
+        latch_inv(*final(l)),
+        final(l).seen == counter,
         copied <==> (old(l).seen < u64::MAX && counter == old(l).seen + 1),
-        copied ==> l.frame == Some(counter),
-        !copied ==> l.frame == old(l).frame,
-        old(l).boundary_seen@.subset_of(l.boundary_seen@),
+        copied ==> final(l).frame == Some(counter),
+        !copied ==> final(l).frame == old(l).frame,
+        old(l).boundary_seen@.subset_of(final(l).boundary_seen@),
 {
     let finished = old_seen_plus_one(l.seen) == Some(counter);
     l.seen = counter;
