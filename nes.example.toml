@@ -1,6 +1,9 @@
 [desktop]
 rom_path = "./roms/homebrew/homebrew.nes"
 window_scale = 3
+# "frame" (default) runs one NES frame per host frame. "cpu" runs a fixed
+# number of instructions per host frame instead: about 8,000 is one NES frame,
+# so 10000 runs ~25% fast. It shows the last finished frame (ADR 0016).
 step_mode = "frame"
 cpu_steps_per_frame = 10000
 audio_enabled = true
