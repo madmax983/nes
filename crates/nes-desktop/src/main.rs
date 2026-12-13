@@ -29,6 +29,7 @@ use nes_desktop::menu::{
     DesktopMenu, build_native_menu, native_menu_supported, pick_rom_path, rom_picker_supported,
 };
 use nes_desktop::overlay::{OverlayCheatSummary, OverlayCommand, OverlayModel, draw_overlay};
+use nes_desktop::present::CompletedFrame;
 use nes_desktop::rta::{
     CalibrationRecorder, ForbiddenAction, ProfileStatus, RtaEvent, RtaManager, RtaProfile,
     load_profiles, select_profile,
@@ -742,6 +743,7 @@ fn run() -> Result<(), String> {
 
     let mut frame_index = 0_u64;
     let mut frame_rgba = vec![0_u8; FRAME_RGBA_BYTES];
+    let mut completed_frame = CompletedFrame::new(&core);
     let mut next_frame_deadline = Instant::now();
     let capture = runtime.capture.clone();
     let mut metrics = PerfMetrics::new(
@@ -1198,7 +1200,7 @@ fn run() -> Result<(), String> {
                 }
             } else if rewind_held {
                 time_machine.rewind_step(&mut core);
-            } else if let Err(err) = advance_core_for_host_frame(&mut core, step_mode) {
+            } else if let Err(err) = advance_core_for_host_frame(&mut core, step_mode, &mut completed_frame) {
                 eprintln!("CPU halted at PC ${:04X}: {err}", core.cpu_pc());
                 *control_flow = ControlFlow::Exit;
                 return;
@@ -1267,7 +1269,10 @@ fn run() -> Result<(), String> {
         }
         Event::RedrawRequested(_) => {
             let render_start = Instant::now();
-            core.fill_framebuffer_rgba(&mut frame_rgba);
+            match step_mode {
+                StepMode::Frame => core.fill_framebuffer_rgba(&mut frame_rgba),
+                StepMode::CpuBudget(_) => completed_frame.present_into(&core, &mut frame_rgba),
+            }
             pixels.frame_mut().copy_from_slice(&frame_rgba);
             if overlay.is_open() {
                 draw_overlay(
@@ -1334,7 +1339,13 @@ fn recommended_input_delay_frames(
     }
 }
 
-fn advance_core_for_host_frame(core: &mut NesCore, step_mode: StepMode) -> Result<(), String> {
+/// Runs one host frame of emulation. In CPU-budget mode the budget usually
+/// ends mid-frame, so `completed` keeps the last finished frame for display.
+fn advance_core_for_host_frame(
+    core: &mut NesCore,
+    step_mode: StepMode,
+    completed: &mut CompletedFrame,
+) -> Result<(), String> {
     match step_mode {
         StepMode::Frame => core
             .execute(Command::StepFrame)
@@ -1343,6 +1354,7 @@ fn advance_core_for_host_frame(core: &mut NesCore, step_mode: StepMode) -> Resul
             for _ in 0..steps {
                 core.execute(Command::StepCpu)
                     .map_err(|err| err.to_string())?;
+                completed.capture_if_finished(core);
             }
             Ok(())
         }
@@ -1518,18 +1530,19 @@ mod tests {
     }
 
     use super::{
-        FRAME_HEIGHT, FRAME_WIDTH, GAMEPAD_AXIS_THRESHOLD, GamepadSnapshot, NetplayRuntimeStats,
-        StepMode, WindowEventDecision, advance_core_for_host_frame, apply_gamepad_delta_commands,
-        apply_overlay_keyboard_input, audio_queue_dropped, capture_path_for_frame,
-        classify_window_event, connected_gamepad_ids, controller_state_delta_for_player,
-        element_state_pressed, format_rom_read_error, gamepad_assignments_changed,
-        gamepad_slot_changed, gamepad_snapshot_to_bits, is_player_two_slot, map_virtual_keycode,
-        menu_action_enabled, merge_local_input_bits, overlay_input_requires_redraw,
-        recommended_input_delay_frames, reconcile_core_pause_with_overlay, resync_restored_inputs,
-        rom_picker_supported, scaled_window_dimensions, select_active_gamepad_ids,
-        should_capture_frame, should_log_rollback, should_resume_after_rewind_hold,
-        should_trace_frame, should_update_input_delay, slot_action_for_hotkey,
-        track_keyboard_bits_for_key, update_button_bits, validate_action_allowed, write_frame_ppm,
+        CompletedFrame, FRAME_HEIGHT, FRAME_WIDTH, GAMEPAD_AXIS_THRESHOLD, GamepadSnapshot,
+        NetplayRuntimeStats, StepMode, WindowEventDecision, advance_core_for_host_frame,
+        apply_gamepad_delta_commands, apply_overlay_keyboard_input, audio_queue_dropped,
+        capture_path_for_frame, classify_window_event, connected_gamepad_ids,
+        controller_state_delta_for_player, element_state_pressed, format_rom_read_error,
+        gamepad_assignments_changed, gamepad_slot_changed, gamepad_snapshot_to_bits,
+        is_player_two_slot, map_virtual_keycode, menu_action_enabled, merge_local_input_bits,
+        overlay_input_requires_redraw, recommended_input_delay_frames,
+        reconcile_core_pause_with_overlay, resync_restored_inputs, rom_picker_supported,
+        scaled_window_dimensions, select_active_gamepad_ids, should_capture_frame,
+        should_log_rollback, should_resume_after_rewind_hold, should_trace_frame,
+        should_update_input_delay, slot_action_for_hotkey, track_keyboard_bits_for_key,
+        update_button_bits, validate_action_allowed, write_frame_ppm,
     };
     use gilrs::GamepadId;
     use nes_core::{Button, Command, NesCore};
@@ -2093,7 +2106,8 @@ mod tests {
         assert_eq!(core.cpu_a(), 0x00);
         assert_eq!(core.cpu_pc(), 0x8000);
 
-        advance_core_for_host_frame(&mut core, StepMode::CpuBudget(1))
+        let mut completed = CompletedFrame::new(&core);
+        advance_core_for_host_frame(&mut core, StepMode::CpuBudget(1), &mut completed)
             .expect("cpu budget stepping should succeed");
         assert_eq!(core.cpu_a(), 0x42);
         assert_eq!(core.cpu_pc(), 0x8002);
