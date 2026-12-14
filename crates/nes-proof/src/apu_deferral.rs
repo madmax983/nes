@@ -119,10 +119,10 @@ pub const FRAME_STEP_5_END: u16 = 37_282;
 /// Whether `Apu::clock_frame_sequencer` does anything when the incremented
 /// `frame_cycle` is `v`.
 pub open spec fn is_step(mode_5: bool, v: int) -> bool {
-    v == FRAME_STEP_1 || v == FRAME_STEP_2 || v == FRAME_STEP_3 || if mode_5 {
-        v == FRAME_STEP_5 || v == FRAME_STEP_5_END
+    v == FRAME_STEP_1 as int || v == FRAME_STEP_2 as int || v == FRAME_STEP_3 as int || if mode_5 {
+        v == FRAME_STEP_5 as int || v == FRAME_STEP_5_END as int
     } else {
-        FRAME_STEP_4_IRQ <= v <= FRAME_STEP_4_END
+        FRAME_STEP_4_IRQ as int <= v <= FRAME_STEP_4_END as int
     }
 }
 
