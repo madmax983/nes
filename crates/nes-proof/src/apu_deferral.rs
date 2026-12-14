@@ -129,7 +129,7 @@ pub open spec fn is_step(mode_5: bool, v: int) -> bool {
 /// `Apu::frame_sequencer_quiet_cycles`: the cycles before the next step.
 pub fn frame_sequencer_quiet_cycles(frame_cycle: u16, mode_5: bool) -> (q: u64)
     ensures
-        forall|i: int| 1 <= i <= q ==> !is_step(mode_5, frame_cycle + i),
+        forall|v: int| frame_cycle < v <= frame_cycle + q ==> !#[trigger] is_step(mode_5, v),
 {
     if !mode_5 && FRAME_STEP_4_IRQ <= frame_cycle && frame_cycle < FRAME_STEP_4_END {
         return 0;
