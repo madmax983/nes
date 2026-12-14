@@ -76,6 +76,27 @@ const LENGTH_TABLE: [u8; 32] = [
     192, 24, 72, 26, 16, 28, 32, 30,
 ];
 
+/// Advances a reload-on-zero down-counter (`counter == 0` reloads it from
+/// `reload` and clocks the unit it drives, otherwise it decrements) by
+/// `clocks` clocks at once. Returns how many reloads happened.
+///
+/// Equal to `clocks` single clocks: the first `counter` clocks only count
+/// down, the next one reloads, and from then on every `reload + 1` clocks
+/// reload once more.
+fn advance_divider(counter: &mut u16, reload: u16, clocks: u64) -> u64 {
+    let current = u64::from(*counter);
+    if clocks <= current {
+        // In range: `clocks <= current <= u16::MAX`.
+        *counter = (current - clocks) as u16;
+        return 0;
+    }
+    let rest = clocks - current - 1;
+    let period = u64::from(reload) + 1;
+    // In range: the remainder is below `period`, so this is in `0..=reload`.
+    *counter = (u64::from(reload) - rest % period) as u16;
+    1 + rest / period
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// DMC DMA fetch request produced by the APU.
 pub struct DmcDmaRequest {
@@ -177,6 +198,13 @@ impl PulseChannel {
         } else {
             self.timer_counter = self.timer_counter.saturating_sub(1);
         }
+    }
+
+    /// `clocks` calls of [`Self::clock_timer`].
+    fn clock_timer_by(&mut self, clocks: u64) {
+        let steps = advance_divider(&mut self.timer_counter, self.timer_reload, clocks);
+        // In range: masked to the 8-step duty sequence.
+        self.duty_step = ((u64::from(self.duty_step) + steps) & 0x07) as u8;
     }
 
     fn clock_quarter_frame(&mut self) {
@@ -343,6 +371,16 @@ impl TriangleChannel {
         }
     }
 
+    /// `clocks` calls of [`Self::clock_timer`]. The sequencer gate reads
+    /// only state that a timer clock does not change, so it holds for all.
+    fn clock_timer_by(&mut self, clocks: u64) {
+        let steps = advance_divider(&mut self.timer_counter, self.timer_reload, clocks);
+        if self.length_counter > 0 && self.linear_counter > 0 && self.timer_reload >= 2 {
+            // In range: masked to the 32-step sequence.
+            self.sequence_step = ((u64::from(self.sequence_step) + steps) & 0x1F) as u8;
+        }
+    }
+
     fn clock_quarter_frame(&mut self) {
         if self.linear_reload_flag {
             self.linear_counter = self.linear_reload_value;
@@ -437,13 +475,25 @@ impl NoiseChannel {
     fn clock_timer(&mut self) {
         if self.timer_counter == 0 {
             self.timer_counter = self.timer_reload;
-            let tap = if self.mode { 6 } else { 1 };
-            let feedback = (self.shift_register & 0x0001) ^ ((self.shift_register >> tap) & 0x0001);
-            self.shift_register >>= 1;
-            self.shift_register |= feedback << 14;
+            self.clock_shift_register();
         } else {
             self.timer_counter = self.timer_counter.saturating_sub(1);
         }
+    }
+
+    /// `clocks` calls of [`Self::clock_timer`].
+    fn clock_timer_by(&mut self, clocks: u64) {
+        let steps = advance_divider(&mut self.timer_counter, self.timer_reload, clocks);
+        for _ in 0..steps {
+            self.clock_shift_register();
+        }
+    }
+
+    fn clock_shift_register(&mut self) {
+        let tap = if self.mode { 6 } else { 1 };
+        let feedback = (self.shift_register & 0x0001) ^ ((self.shift_register >> tap) & 0x0001);
+        self.shift_register >>= 1;
+        self.shift_register |= feedback << 14;
     }
 
     fn clock_quarter_frame(&mut self) {
@@ -606,6 +656,34 @@ impl DmcChannel {
         }
 
         None
+    }
+
+    /// How many of the next cycles [`Self::step_timer`] request no DMA.
+    ///
+    /// With no sample bytes left it never requests one. Otherwise, while
+    /// the buffer holds a byte, the request comes on the output clock that
+    /// empties the shift register and takes the byte: the
+    /// `bits_remaining`-th timer expiry from now, `timer_counter + 1`
+    /// cycles away and then one every `rate_period` cycles.
+    fn fetch_quiet_cycles(&self) -> u64 {
+        if self.bytes_remaining == 0 {
+            return u64::MAX;
+        }
+        if self.dma_pending || self.sample_buffer.is_none() {
+            return 0;
+        }
+        u64::from(self.timer_counter)
+            + u64::from(self.bits_remaining.saturating_sub(1)) * u64::from(self.rate_period())
+    }
+
+    /// How many of the next cycles [`Self::step_timer`] would only count
+    /// its timer down: no output clock and no DMA request.
+    fn quiet_cycles(&self) -> u64 {
+        if !self.dma_pending && self.sample_buffer.is_none() && self.bytes_remaining > 0 {
+            0
+        } else {
+            u64::from(self.timer_counter)
+        }
     }
 
     fn clock_output(&mut self) {
@@ -905,6 +983,120 @@ impl Apu {
         }
 
         dmc_request
+    }
+
+    /// Steps up to `max_cycles` CPU cycles, stopping early right after a
+    /// cycle that requests a DMC DMA. Returns the cycles run and that
+    /// request.
+    ///
+    /// Equal to calling [`Self::step_cpu_cycle`] once per cycle (ADR 0017):
+    /// runs of cycles on which nothing but the channel timers moves (no
+    /// frame-sequencer step, `$4017` delay, DMC output clock or DMA
+    /// request, or output sample) are advanced in closed form, and every
+    /// other cycle runs through `step_cpu_cycle` itself.
+    pub fn step_cycles(&mut self, max_cycles: u64, paused: bool) -> (u64, Option<DmcDmaRequest>) {
+        let mut ran = 0_u64;
+        while ran < max_cycles {
+            let quiet = self.quiet_cycles().min(max_cycles - ran);
+            if quiet > 0 {
+                self.advance_quiet_cycles(quiet);
+                ran += quiet;
+                if ran == max_cycles {
+                    break;
+                }
+            }
+            ran += 1;
+            if let Some(request) = self.step_cpu_cycle(paused) {
+                return (ran, Some(request));
+            }
+        }
+        (ran, None)
+    }
+
+    /// How many of the next CPU cycles leave everything the CPU can see
+    /// unchanged while no APU register is touched: [`Self::peek_status`]
+    /// and [`Self::irq_pending`] stay as they are and no DMC DMA is
+    /// requested. Capped at one frame-sequencer period.
+    ///
+    /// The core runs that many cycles' worth of instructions before it
+    /// steps the APU at all (ADR 0017): only the frame sequencer (length
+    /// counters, frame IRQ), a pending `$4017` write and the DMC's next
+    /// sample fetch (`$4015` bit 4, DMC IRQ) change what is visible.
+    #[must_use]
+    pub fn observable_quiet_cycles(&self) -> u64 {
+        const CAP: u64 = FRAME_STEP_5_END as u64;
+        if self.frame_write_delay > 0 {
+            return 0;
+        }
+        self.frame_sequencer_quiet_cycles()
+            .min(self.dmc.fetch_quiet_cycles())
+            .min(CAP)
+    }
+
+    /// How many of the next CPU cycles only move the channel timers (see
+    /// [`Self::step_cycles`]).
+    fn quiet_cycles(&self) -> u64 {
+        if self.frame_write_delay > 0 {
+            return 0;
+        }
+        // Cycles before the next output sample: cycle `i` emits one once
+        // `accumulator + i * rate` reaches the CPU clock.
+        let Some(sample_room) = (CPU_CLOCK_HZ - 1).checked_sub(self.sample_accumulator) else {
+            return 0;
+        };
+        let sample_quiet = sample_room / u64::from(AUDIO_SAMPLE_RATE);
+        sample_quiet
+            .min(self.frame_sequencer_quiet_cycles())
+            .min(self.dmc.quiet_cycles())
+    }
+
+    /// Cycles before the frame sequencer's next step: the cycle whose
+    /// incremented `frame_cycle` hits a step in
+    /// [`Self::clock_frame_sequencer`].
+    fn frame_sequencer_quiet_cycles(&self) -> u64 {
+        const STEPS_4: [u16; 4] = [FRAME_STEP_1, FRAME_STEP_2, FRAME_STEP_3, FRAME_STEP_4_IRQ];
+        const STEPS_5: [u16; 5] = [
+            FRAME_STEP_1,
+            FRAME_STEP_2,
+            FRAME_STEP_3,
+            FRAME_STEP_5,
+            FRAME_STEP_5_END,
+        ];
+        let steps: &[u16] = if self.frame_mode_5 {
+            &STEPS_5
+        } else {
+            &STEPS_4
+        };
+        let next_4_step_end =
+            !self.frame_mode_5 && (FRAME_STEP_4_IRQ..FRAME_STEP_4_END).contains(&self.frame_cycle);
+        if next_4_step_end {
+            return 0;
+        }
+        steps
+            .iter()
+            .find(|&&step| step > self.frame_cycle)
+            .map_or(u64::MAX, |&step| u64::from(step - self.frame_cycle - 1))
+    }
+
+    /// `cycles` quiet cycles of [`Self::step_cpu_cycle`] in closed form.
+    fn advance_quiet_cycles(&mut self, cycles: u64) {
+        let start = self.cpu_cycles;
+        self.cpu_cycles = self.cpu_cycles.saturating_add(cycles);
+        // In range: quiet runs end before the next output sample, so they
+        // are at most `CPU_CLOCK_HZ / AUDIO_SAMPLE_RATE` (~40) cycles long.
+        self.frame_cycle = self.frame_cycle.saturating_add(cycles as u16);
+        self.triangle.clock_timer_by(cycles);
+        // Pulse and noise timers tick on even CPU cycles: count the even
+        // values among `start + 1 ..= start + cycles`.
+        let even_cycles = self.cpu_cycles / 2 - start / 2;
+        self.pulse1.clock_timer_by(even_cycles);
+        self.pulse2.clock_timer_by(even_cycles);
+        self.noise.clock_timer_by(even_cycles);
+        // In range: callers pass at most the DMC timer's counter.
+        self.dmc.timer_counter -= cycles as u16;
+        self.sample_accumulator = self
+            .sample_accumulator
+            .saturating_add(cycles * u64::from(AUDIO_SAMPLE_RATE));
     }
 
     /// Loads one fetched DMC sample byte.
@@ -1586,5 +1778,204 @@ mod tests {
         }
         five.frame_cycle = FRAME_STEP_4_IRQ - 1;
         assert!(!five.irq_may_rise_within(7));
+    }
+
+    /// `advance_divider` equals one reload-on-zero clock at a time.
+    #[test]
+    fn advance_divider_matches_single_clocks() {
+        for reload in [0_u16, 1, 2, 7, 54, 2_034] {
+            for start in [0_u16, 1, 3, 9, 300] {
+                for clocks in 0_u64..700 {
+                    let mut fast = start;
+                    let fast_reloads = advance_divider(&mut fast, reload, clocks);
+                    let mut slow = start;
+                    let mut slow_reloads = 0;
+                    for _ in 0..clocks {
+                        if slow == 0 {
+                            slow = reload;
+                            slow_reloads += 1;
+                        } else {
+                            slow -= 1;
+                        }
+                    }
+                    assert_eq!((fast, fast_reloads), (slow, slow_reloads));
+                }
+            }
+        }
+    }
+
+    /// One step of the batched-vs-per-cycle comparison below: a register
+    /// write, then a burst of `cycles` CPU cycles.
+    #[derive(Debug, Clone)]
+    struct BatchStep {
+        addr: u16,
+        value: u8,
+        cycles: u16,
+        dmc_byte: u8,
+    }
+
+    fn batch_step() -> impl proptest::strategy::Strategy<Value = BatchStep> {
+        use proptest::prelude::*;
+        // Weighted towards the registers that change timing: timers,
+        // lengths, `$4015`, `$4017` and the DMC rate/length/loop/IRQ bits.
+        let addr = prop_oneof![
+            (0x4000_u16..=0x4013),
+            Just(0x4015_u16),
+            Just(0x4017_u16),
+            Just(0x4003_u16),
+            Just(0x400B_u16),
+            Just(0x4010_u16),
+            Just(0x4013_u16),
+        ];
+        (
+            addr,
+            any::<u8>(),
+            prop_oneof![1_u16..8, 1_u16..600, Just(514_u16)],
+            any::<u8>(),
+        )
+            .prop_map(|(addr, value, cycles, dmc_byte)| BatchStep {
+                addr,
+                value,
+                cycles,
+                dmc_byte,
+            })
+    }
+
+    /// Runs `steps` on a per-cycle APU and a batched one, serving DMC DMA
+    /// requests the way the core does, and checks every observable
+    /// (requests, cycle of each, full state, queued samples) agrees.
+    fn assert_batched_matches_per_cycle(steps: &[BatchStep], paused: bool) {
+        let mut slow = Apu::new();
+        let mut fast = Apu::new();
+        for step in steps {
+            slow.write_register(step.addr, step.value);
+            fast.write_register(step.addr, step.value);
+            let mut slow_requests = alloc::vec::Vec::new();
+            for cycle in 0..u64::from(step.cycles) {
+                if let Some(request) = slow.step_cpu_cycle(paused) {
+                    slow_requests.push((cycle + 1, request));
+                    slow.load_dmc_sample(step.dmc_byte);
+                }
+            }
+            let mut fast_requests = alloc::vec::Vec::new();
+            let mut done = 0_u64;
+            while done < u64::from(step.cycles) {
+                let (ran, request) = fast.step_cycles(u64::from(step.cycles) - done, paused);
+                assert!(ran > 0);
+                done += ran;
+                if let Some(request) = request {
+                    fast_requests.push((done, request));
+                    fast.load_dmc_sample(step.dmc_byte);
+                }
+            }
+            assert_eq!(done, u64::from(step.cycles));
+            assert_eq!(fast_requests, slow_requests);
+            assert_eq!(fast, slow, "after {step:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// `step_cycles` is bit-identical to `step_cpu_cycle` per cycle
+        /// for any register traffic and burst lengths (ADR 0017).
+        #[test]
+        fn step_cycles_matches_step_cpu_cycle(
+            steps in proptest::collection::vec(batch_step(), 1..40),
+            paused in proptest::prelude::any::<bool>(),
+        ) {
+            assert_batched_matches_per_cycle(&steps, paused);
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// Soundness of the core's deferred APU stepping: through
+        /// `observable_quiet_cycles` cycles nothing the CPU can see changes
+        /// and no DMA is requested, from any reachable state.
+        #[test]
+        fn observable_quiet_cycles_hide_no_visible_change(
+            steps in proptest::collection::vec(batch_step(), 1..40),
+        ) {
+            let mut apu = Apu::new();
+            for step in &steps {
+                apu.write_register(step.addr, step.value);
+                for _ in 0..step.cycles {
+                    let quiet = apu.observable_quiet_cycles();
+                    let status = apu.peek_status();
+                    let irq = apu.irq_pending();
+                    let mut probe = apu.clone();
+                    for cycle in 0..quiet.min(40_000) {
+                        let request = probe.step_cpu_cycle(false);
+                        proptest::prop_assert!(request.is_none(), "DMA at {cycle}/{quiet}");
+                        proptest::prop_assert_eq!(probe.peek_status(), status, "status at {}/{}", cycle, quiet);
+                        proptest::prop_assert_eq!(probe.irq_pending(), irq);
+                    }
+                    // Jump ahead so the next probe starts elsewhere.
+                    let skip = quiet.clamp(1, 64);
+                    for _ in 0..skip {
+                        if apu.step_cpu_cycle(false).is_some() {
+                            apu.load_dmc_sample(step.dmc_byte);
+                        }
+                    }
+                    if skip > 1 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A long run through whole frame-sequencer periods in both modes with
+    /// all channels and a looping DMC sample playing.
+    #[test]
+    fn step_cycles_matches_step_cpu_cycle_over_long_runs() {
+        let setup = [
+            (0x4015, 0x1F),
+            (0x4000, 0xBF),
+            (0x4002, 0x23),
+            (0x4003, 0x08),
+            (0x4004, 0x7F),
+            (0x4005, 0x89),
+            (0x4006, 0x05),
+            (0x4007, 0x01),
+            (0x4008, 0x81),
+            (0x400A, 0x40),
+            (0x400B, 0x08),
+            (0x400C, 0x3F),
+            (0x400E, 0x83),
+            (0x400F, 0x08),
+            (0x4010, 0xCF),
+            (0x4012, 0x10),
+            (0x4013, 0x02),
+            (0x4015, 0x1F),
+        ];
+        let mut steps: alloc::vec::Vec<BatchStep> = setup
+            .iter()
+            .map(|&(addr, value)| BatchStep {
+                addr,
+                value,
+                cycles: 3,
+                dmc_byte: 0xA5,
+            })
+            .collect();
+        for (index, frame_mode) in [0x00_u8, 0x80, 0x40, 0xC0].into_iter().enumerate() {
+            steps.push(BatchStep {
+                addr: 0x4017,
+                value: frame_mode,
+                cycles: 7,
+                dmc_byte: 0x5A,
+            });
+            for burst in 0..150_u16 {
+                steps.push(BatchStep {
+                    addr: 0x4010,
+                    value: if burst % 50 == 0 { 0x4F } else { 0xCF },
+                    cycles: 1 + (burst * 37 + index as u16) % 600,
+                    dmc_byte: burst as u8,
+                });
+            }
+        }
+        assert_batched_matches_per_cycle(&steps, false);
     }
 }
