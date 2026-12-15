@@ -992,6 +992,22 @@ pub struct NesCore {
     /// The cartridge's NES 2.0 header says it has no work RAM: `$6000-$7FFF`
     /// is open bus (reads return the address high byte; writes are lost).
     prg_ram_absent: bool,
+    /// APU cycles the hardware has run but the APU has not stepped yet
+    /// (ADR 0017). Always empty outside the stepping commands.
+    apu_deferral: ApuDeferral,
+}
+
+/// Deferred APU stepping (ADR 0017): while nothing the CPU can see in the
+/// APU changes ([`Apu::observable_quiet_cycles`]), the core lets the APU
+/// fall behind and steps it in one batch when the horizon runs out, at an
+/// APU register access, or at the end of a stepping command.
+#[derive(Debug, Clone, Copy, Default)]
+struct ApuDeferral {
+    /// Cycles run by the hardware but not yet by the APU.
+    debt: u64,
+    /// Cycles, counted from the APU's own position, during which deferring
+    /// is safe. Zero when not yet measured.
+    horizon: u64,
 }
 
 /// Errors that can occur when interacting with the [`NesCore`].
@@ -1050,6 +1066,7 @@ impl NesCore {
             scratch_mmio_reads: Vec::new(),
             chr_scratch: Box::new([0; CHR_8K_BYTES]),
             prg_ram_absent: false,
+            apu_deferral: ApuDeferral::default(),
         }
     }
 
@@ -1086,6 +1103,7 @@ impl NesCore {
             core::ptr::write(&mut (*ptr).scratch_writes, Vec::new());
             core::ptr::write(&mut (*ptr).scratch_mmio_reads, Vec::new());
             core::ptr::write(&mut (*ptr).prg_ram_absent, false);
+            core::ptr::write(&mut (*ptr).apu_deferral, ApuDeferral::default());
             // 8 KiB zeroed box via raw allocator (manual layout).
             let chr_size = CHR_8K_BYTES * core::mem::size_of::<u8>();
             let chr_layout =
@@ -1653,16 +1671,20 @@ impl NesCore {
                 return Ok(());
             }
             Command::StepCpu => {
-                self.step_single_instruction()?;
+                let result = self.step_single_instruction();
+                self.flush_apu();
+                result?;
                 return Ok(());
             }
             Command::StepScanline => {
-                self.step_until_next_scanline()?;
-                return Ok(());
+                let result = self.step_until_next_scanline();
+                self.flush_apu();
+                return result;
             }
             Command::StepFrame => {
-                self.step_until_next_frame()?;
-                return Ok(());
+                let result = self.step_until_next_frame();
+                self.flush_apu();
+                return result;
             }
             Command::SetSpeed(speed) => {
                 if speed == 0 {
@@ -1849,7 +1871,7 @@ impl NesCore {
     /// See [`LoadedMapper::irq_may_rise_within`] and
     /// [`Apu::irq_may_rise_within`].
     fn irq_may_rise_within(&self, cycles: u8) -> bool {
-        self.apu.irq_may_rise_within(cycles)
+        self.apu_irq_may_rise_within(cycles)
             || self
                 .mapper
                 .as_ref()
@@ -2509,6 +2531,7 @@ impl NesCore {
             self.advance_hardware_cycles(1);
             return poll;
         }
+        self.flush_apu();
         self.scheduler.advance_by(1);
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
         let apu_irq = self.apu.irq_pending();
@@ -2601,6 +2624,7 @@ impl NesCore {
             } else if addr == 0x4016 {
                 self.ports.write_controller_strobe(value);
             } else {
+                self.flush_apu();
                 self.apu.write_register(addr, value);
             }
         }
@@ -2705,10 +2729,8 @@ impl NesCore {
     }
 
     fn sync_ppu_register_image(&mut self) {
-        for register in 0x2000..=0x2007 {
-            self.cpu
-                .write_byte(register, self.ppu.cpu_read_value(register));
-        }
+        self.cpu
+            .write_ppu_register_image(&self.ppu.cpu_register_image());
         self.cpu.write_byte(0x4015, self.apu.peek_status());
         self.cpu
             .write_byte(0x4016, self.ports.controller_port_sample(Player::One));
@@ -2752,6 +2774,7 @@ impl NesCore {
                 }
             }
             0x4015 => {
+                self.flush_apu();
                 let _ = self.apu.read_status();
             }
             0x4016 => self.ports.consume_controller_read(Player::One),
@@ -2789,42 +2812,86 @@ impl NesCore {
         // once whether it needs the per-dot callback at all (only MMC3, FME-7
         // and MMC5 do); every other mapper skips two enum dispatches per dot.
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
+        let chr_fetches = self.ppu.records_chr_fetches();
 
-        if self.ppu.records_chr_fetches() {
-            // The MMC2/MMC4 CHR latch reacts to individual pattern fetches,
-            // so it interleaves with every dot.
-            for _ in 0..cycles {
-                let dmc_request = self.apu.step_cpu_cycle(self.paused);
-                for _ in 0..3 {
-                    self.ppu.step_dot();
-                    if dot_hooks {
-                        self.run_mapper_dot_hooks();
-                    }
-                    self.pump_mapper_chr_fetches();
-                }
-                if let Some(request) = dmc_request {
-                    self.apply_dmc_dma_request(request);
-                }
-            }
+        let deferral = &mut self.apu_deferral;
+        if deferral.horizon == 0 && deferral.debt == 0 {
+            deferral.horizon = self.apu.observable_quiet_cycles();
+        }
+        if deferral.debt + cycles <= deferral.horizon {
+            // Nothing the CPU sees in the APU changes over these cycles and
+            // no DMC DMA starts, so the APU can catch up later.
+            deferral.debt += cycles;
+            // In range: the longest burst is an OAM DMA stall (514 cycles).
+            self.step_dots_for_cycles((cycles * 3) as u32, chr_fetches, dot_hooks);
             return;
         }
+        self.flush_apu();
 
         // The APU never reads PPU or mapper state (nor they APU state), so
-        // the burst's dots can run in one batch after the APU cycles. The
-        // batch is flushed before a DMC DMA, which reads the CPU bus and
-        // stalls with its own per-dot PPU steps, so the PPU and mapper are
-        // exactly where the per-cycle loop would have them at that point.
-        let mut dots = 0_u32;
-        for _ in 0..cycles {
-            let dmc_request = self.apu.step_cpu_cycle(self.paused);
-            dots += 3;
+        // the burst's APU cycles run in one batch (`Apu::step_cycles`) and
+        // the dots after them. The batch stops at a DMC DMA, which reads the
+        // CPU bus and stalls with its own per-dot PPU steps, so the PPU and
+        // mapper are first brought to exactly where the per-cycle loop would
+        // have them at that point.
+        let mut remaining = cycles;
+        while remaining > 0 {
+            let (ran, dmc_request) = self.apu.step_cycles(remaining, self.paused);
+            remaining -= ran;
+            // In range: the longest burst is an OAM DMA stall (514 cycles).
+            self.step_dots_for_cycles((ran * 3) as u32, chr_fetches, dot_hooks);
             if let Some(request) = dmc_request {
-                self.step_dots_batched(dots, dot_hooks);
-                dots = 0;
                 self.apply_dmc_dma_request(request);
             }
         }
-        self.step_dots_batched(dots, dot_hooks);
+    }
+
+    /// Runs `dots` PPU dots with the mapper hooks they need.
+    fn step_dots_for_cycles(&mut self, dots: u32, chr_fetches: bool, dot_hooks: bool) {
+        if chr_fetches {
+            // The MMC2/MMC4 CHR latch reacts to individual pattern
+            // fetches, so it interleaves with every dot.
+            for _ in 0..dots {
+                self.ppu.step_dot();
+                if dot_hooks {
+                    self.run_mapper_dot_hooks();
+                }
+                self.pump_mapper_chr_fetches();
+            }
+        } else {
+            self.step_dots_batched(dots, dot_hooks);
+        }
+    }
+
+    /// Steps the APU through its deferred cycles (see [`ApuDeferral`]) and
+    /// forgets the horizon, which the next burst measures afresh.
+    fn flush_apu(&mut self) {
+        let debt = core::mem::take(&mut self.apu_deferral).debt;
+        if debt == 0 {
+            return;
+        }
+        let (ran, request) = self.apu.step_cycles(debt, self.paused);
+        // The horizon rules out a DMA request inside the debt
+        // (`Apu::observable_quiet_cycles`, proptested), so the batch always
+        // runs to the end; serve a request anyway rather than drop it.
+        debug_assert!(ran == debt && request.is_none());
+        if let Some(request) = request {
+            self.apply_dmc_dma_request(request);
+            let (_, _) = self.apu.step_cycles(debt - ran, self.paused);
+        }
+    }
+
+    /// [`Apu::irq_may_rise_within`] for the hardware's position, which is
+    /// ahead of the APU's by the deferred cycles.
+    fn apu_irq_may_rise_within(&self, cycles: u8) -> bool {
+        let ApuDeferral { debt, horizon } = self.apu_deferral;
+        if debt == 0 {
+            self.apu.irq_may_rise_within(cycles)
+        } else {
+            // Inside the horizon nothing visible changes, the IRQ line
+            // included; past it, conservatively assume it may rise.
+            debt + u64::from(cycles) > horizon
+        }
     }
 
     /// Runs `dots` PPU dots in spans, and when the mapper has dot hooks
@@ -3195,6 +3262,78 @@ mod tests {
         }
         assert!(mmc3.irq_pending());
         core
+    }
+
+    /// An NROM core that plays every APU channel with a DMC sample whose
+    /// end-of-sample IRQ restarts it, acknowledges frame IRQs, and polls
+    /// `$4015` every 256 loop iterations: deferred APU stepping (ADR 0017)
+    /// has to stop and catch up at each of those.
+    fn apu_busy_core() -> NesCore {
+        let program: &[u8] = &[
+            0xA9, 0x8F, 0x8D, 0x10, 0x40, // DMC: IRQ on, rate 15
+            0xA9, 0x00, 0x8D, 0x12, 0x40, // sample at $C000
+            0xA9, 0x04, 0x8D, 0x13, 0x40, // 65 bytes
+            0xA9, 0x1F, 0x8D, 0x15, 0x40, // all channels on
+            0xA9, 0x00, 0x8D, 0x17, 0x40, // 4-step, frame IRQ on
+            0xA9, 0xBF, 0x8D, 0x00, 0x40, // pulse 1
+            0xA9, 0x08, 0x8D, 0x03, 0x40, 0xA9, 0x81, 0x8D, 0x08, 0x40, // triangle
+            0xA9, 0x08, 0x8D, 0x0B, 0x40, 0xA9, 0x3F, 0x8D, 0x0C, 0x40, // noise
+            0xA9, 0x08, 0x8D, 0x0F, 0x40, 0x58, // CLI
+            0xE6, 0x01, 0xD0, 0xFC, // INC $01 / BNE
+            0xAD, 0x15, 0x40, 0x85, 0x00, // LDA $4015 / STA $00
+            0x4C, 0x38, 0x80, // JMP $8038
+        ];
+        let handler: &[u8] = &[
+            0xAD, 0x15, 0x40, // LDA $4015 (acks the frame IRQ)
+            0xA9, 0x1F, 0x8D, 0x15, 0x40, // restart DMC, ack its IRQ
+            0xE6, 0x02, // INC $02
+            0x40, // RTI
+        ];
+        let mut rom = vec![
+            0x4E, 0x45, 0x53, 0x1A, 2, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut prg = vec![0xEA_u8; 32 * 1024];
+        prg[..program.len()].copy_from_slice(program);
+        prg[0x1000..0x1000 + handler.len()].copy_from_slice(handler);
+        for (offset, byte) in prg[0x4000..0x4100].iter_mut().enumerate() {
+            *byte = (offset as u8).wrapping_mul(0x5B) ^ 0x3C; // sample data
+        }
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]); // reset
+        prg[0x7FFE..0x8000].copy_from_slice(&[0x00, 0x90]); // IRQ
+        rom.extend_from_slice(&prg);
+        rom.extend_from_slice(&[0; 8 * 1024]);
+        let mut core = NesCore::new();
+        core.load_ines_rom(&rom).expect("ROM loads");
+        core
+    }
+
+    /// Deferring the APU across a whole frame (`StepFrame`) ends in exactly
+    /// the state of catching it up after every instruction (`StepCpu`):
+    /// DMC DMAs, DMC and frame IRQs, `$4015` reads and writes all land on
+    /// the same cycles, and the same samples are queued.
+    #[test]
+    fn deferred_apu_stepping_matches_per_instruction_catch_up() {
+        let mut framed = apu_busy_core();
+        let mut stepped = apu_busy_core();
+        for _ in 0..40 {
+            framed.execute(Command::StepFrame).expect("frame");
+            let frame = stepped.ppu.frame_counter();
+            while stepped.ppu.frame_counter() == frame {
+                stepped.execute(Command::StepCpu).expect("instruction");
+            }
+            assert_eq!(framed.apu_deferral.debt, 0);
+            assert_eq!(framed.apu, stepped.apu);
+            assert_eq!(framed.cpu.snapshot(), stepped.cpu.snapshot());
+            assert_eq!(framed.state_hash(), stepped.state_hash());
+        }
+        // The program really exercised the paths that stop a deferral.
+        assert!(framed.apu.dmc_fetch_count() > 100);
+        assert!(framed.cpu.read_byte(0x0002) > 10, "IRQs taken");
+        let mut framed_samples = [0_i16; 735];
+        let mut stepped_samples = [0_i16; 735];
+        framed.apu.fill_samples(&mut framed_samples, false);
+        stepped.apu.fill_samples(&mut stepped_samples, false);
+        assert_eq!(framed_samples, stepped_samples);
     }
 
     /// An NROM core running `program` at `$8000` (NMI handler at `$9000`),

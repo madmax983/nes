@@ -273,6 +273,12 @@ impl Cpu {
         self.memory[normalize_cpu_addr(addr) as usize] = value;
     }
 
+    /// Writes the PPU register image (`$2000-$2007`), equal to one
+    /// [`Self::write_byte`] per register.
+    pub fn write_ppu_register_image(&mut self, image: &[u8; 8]) {
+        self.memory[0x2000..0x2008].copy_from_slice(image);
+    }
+
     /// Copies `bytes` into the CPU memory image starting at `addr`, for the
     /// cartridge windows (`$4020..=$FFFF`), which are not mirrored, so this
     /// equals one [`Self::write_byte`] per byte.

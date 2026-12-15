@@ -1379,6 +1379,25 @@ impl Ppu {
         (value & driven) | (self.decayed_open_bus() & !driven)
     }
 
+    /// [`Self::cpu_read_value`] of `$2000-$2007`, in register order.
+    ///
+    /// The core refreshes the CPU's register image before every
+    /// instruction, so this decays the open-bus latch once for all eight
+    /// registers instead of once per register (that decay loop was the
+    /// largest single cost per instruction, ADR 0017).
+    #[must_use]
+    pub fn cpu_register_image(&self) -> [u8; 8] {
+        let open_bus = self.decayed_open_bus();
+        let mut image = [open_bus; 8];
+        for (register, slot) in (0x2002_u16..).zip(&mut image[2..]) {
+            if matches!(register, 0x2002 | 0x2004 | 0x2007) {
+                let (value, driven) = self.driven_read_bits(register);
+                *slot = (value & driven) | (open_bus & !driven);
+            }
+        }
+        image
+    }
+
     /// Applies a CPU read of `register` that returned `value` to the I/O
     /// latch: the bits the register drives are refreshed with it.
     pub fn on_register_read(&mut self, register: u16, value: u8) {
@@ -1405,13 +1424,18 @@ impl Ppu {
     /// The latch with every bit not refreshed for [`OPEN_BUS_DECAY_FRAMES`]
     /// cleared.
     fn decayed_open_bus(&self) -> u8 {
-        let mut value = self.open_bus;
+        // A bit decays once `frame_counter - refreshed` (saturating) reaches
+        // the decay time, i.e. once `refreshed <= frame_counter - decay`.
+        // Branch-free over all eight bits: this runs before every
+        // instruction (ADR 0017).
+        let Some(cutoff) = self.frame_counter.checked_sub(OPEN_BUS_DECAY_FRAMES) else {
+            return self.open_bus;
+        };
+        let mut kept = 0_u8;
         for (bit, &refreshed) in self.open_bus_refreshed.iter().enumerate() {
-            if self.frame_counter.saturating_sub(refreshed) >= OPEN_BUS_DECAY_FRAMES {
-                value &= !(1 << bit);
-            }
+            kept |= u8::from(refreshed > cutoff) << bit;
         }
-        value
+        self.open_bus & kept
     }
 
     fn refresh_open_bus(&mut self, value: u8, mask: u8) {
@@ -4023,5 +4047,45 @@ mod tests {
                 assert_eq!(row, expected.as_slice(), "seed {seed} y {y}");
             }
         }
+    }
+
+    /// `cpu_register_image` is `cpu_read_value` of each register, through
+    /// latch refreshes, partial decay, palette and OAM reads.
+    #[test]
+    fn cpu_register_image_matches_per_register_reads() {
+        let mut ppu = Ppu::new();
+        let check = |ppu: &Ppu, label: &str| {
+            let image = ppu.cpu_register_image();
+            for (offset, &value) in image.iter().enumerate() {
+                let register = 0x2000 + offset as u16;
+                assert_eq!(
+                    value,
+                    ppu.cpu_read_value(register),
+                    "{label} ${register:04X}"
+                );
+            }
+        };
+        check(&ppu, "power-on");
+        let steps: [(u16, u8); 8] = [
+            (0x2003, 0x02),
+            (0x2004, 0xFF),
+            (0x2006, 0x3F),
+            (0x2006, 0x01),
+            (0x2007, 0x2A),
+            (0x2006, 0x3F),
+            (0x2006, 0x01),
+            (0x2001, 0x5A),
+        ];
+        for (index, &(register, value)) in steps.iter().enumerate() {
+            ppu.write_register(register, value);
+            ppu.on_register_read(0x2002, 0x1F ^ (index as u8));
+            check(&ppu, &format!("after write {index}"));
+            run_frames(&mut ppu, 7);
+            check(&ppu, &format!("after decay {index}"));
+        }
+        ppu.write_register(0x2003, 0x02);
+        check(&ppu, "OAM attribute byte");
+        run_frames(&mut ppu, 40);
+        check(&ppu, "fully decayed");
     }
 }

@@ -186,7 +186,9 @@ fn check_dir(verus: &Path, dir: &Path) -> Result<()> {
             .file_name()
             .map_or_default(|n| n.to_string_lossy().into_owned());
         let ok = gha::group(&format!("[verus] {name}"), || {
-            sh::cmd(verus).arg(file).success()
+            // `status` lets Verus print its diagnostics into the log;
+            // `success` would run it silently.
+            Ok::<_, smop::anyhow::Error>(sh::cmd(verus).arg(file).status()?.success())
         })?;
         if !ok {
             gha::error(
