@@ -59,8 +59,14 @@ pub fn quiet_dots(scanline: u16, dot: u16) -> (quiet: u32)
         return 0;
     };
     let lines: u32 = (last_line - scanline) as u32;
-    assert(lines <= 261);
-    lines * (DOTS_PER_SCANLINE as u32) + (LAST_DOT - dot) as u32
+    let width: u32 = DOTS_PER_SCANLINE as u32;
+    assert(width == 341);
+    assert(lines * width == lines * 341 && lines * width <= 260 * 341) by (nonlinear_arith)
+        requires
+            lines <= 260,
+            width == 341,
+    ;
+    lines * width + (LAST_DOT - dot) as u32
 }
 
 /// `page` is in the register part of the image, `$2000-$5FFF`.
