@@ -29,7 +29,7 @@ const STATUS_VBLANK: u8 = 0x80;
 const DOTS_PER_SCANLINE: u16 = 341;
 const SCANLINES_PER_FRAME: u16 = 262;
 const VBLANK_SCANLINE: u16 = 241;
-const PRE_RENDER_SCANLINE: u16 = 261;
+pub(crate) const PRE_RENDER_SCANLINE: u16 = 261;
 const VBLANK_EDGE_DOT: u16 = 1;
 /// Dots 257-320: the sprite pattern fetch window of a rendering scanline.
 const SPRITE_FETCH_DOTS: core::ops::RangeInclusive<u16> = 257..=320;
@@ -486,6 +486,9 @@ const fn build_plane_bytes() -> [u64; 256] {
     }
     table
 }
+
+/// Multiplying a byte by this repeats it in all eight bytes of a `u64`.
+const EVERY_BYTE: u64 = 0x0101_0101_0101_0101;
 
 /// Opaque flag in [`BgLineBuffer::pixels`]; palette values use bits 0-5.
 const BG_LINE_OPAQUE: u8 = 0x80;
@@ -1581,6 +1584,28 @@ impl Ppu {
         }
     }
 
+    /// How many of the next dots change nothing the CPU can see without
+    /// touching a PPU register: the NMI latch and the frame counter stay as
+    /// they are (ADR 0018). The core lets the PPU fall that far behind.
+    ///
+    /// The run ends on dot 340 of the last line before vblank, or of the last
+    /// one before the pre-render line, so the vblank edge, the odd-frame skip
+    /// and the frame wrap are always stepped with the PPU up to date. Zero
+    /// while the MMC2/MMC4 latch watches every fetch.
+    #[must_use]
+    pub fn quiet_dots(&self) -> u32 {
+        let last_line = match self.scanline {
+            _ if self.record_chr_fetches => return 0,
+            line if line < VBLANK_SCANLINE => VBLANK_SCANLINE - 1,
+            // The vblank edge itself is still ahead.
+            VBLANK_SCANLINE if self.dot < VBLANK_EDGE_DOT => return 0,
+            line if line < PRE_RENDER_SCANLINE => PRE_RENDER_SCANLINE - 1,
+            _ => return 0,
+        };
+        u32::from(last_line - self.scanline) * u32::from(DOTS_PER_SCANLINE)
+            + u32::from(LAST_SPAN_LINE_DOT.saturating_sub(self.dot))
+    }
+
     /// Returns and clears pending NMI edge latch.
     #[must_use]
     pub fn take_nmi_pending(&mut self) -> bool {
@@ -1941,24 +1966,29 @@ impl Ppu {
         }
         self.prepare_bg_line(y, x0);
         let row = y * FRAME_WIDTH;
-        for x in x0..x1 {
-            let bg = self.bg_line.pixels[x];
-            let bg_opaque = bg & BG_LINE_OPAQUE != 0;
-            let sprite = if !sprites {
-                0
-            } else if bg_opaque {
-                self.sprite_line.front[x]
-            } else {
-                self.sprite_line.any[x]
-            };
-            let palette_index = if sprite != 0 {
-                sprite
-            } else if bg_opaque {
-                bg
-            } else {
-                universal
-            };
-            self.framebuffer[row + x] = palette_index & 0x3F;
+        let out = &mut self.framebuffer[row + x0..row + x1];
+        let bg_pixels = &self.bg_line.pixels[x0..x1];
+        // Both loops select without branches over equal-length slices, so
+        // they vectorize.
+        if !sprites {
+            for (out, &bg) in out.iter_mut().zip(bg_pixels) {
+                let color = if bg & BG_LINE_OPAQUE != 0 {
+                    bg
+                } else {
+                    universal
+                };
+                *out = color & 0x3F;
+            }
+            return;
+        }
+        let front = &self.sprite_line.front[x0..x1];
+        let any = &self.sprite_line.any[x0..x1];
+        for (((out, &bg), &front), &any) in out.iter_mut().zip(bg_pixels).zip(front).zip(any) {
+            let opaque = bg & BG_LINE_OPAQUE != 0;
+            let below = if opaque { bg } else { universal };
+            let sprite = if opaque { front } else { any };
+            let color = if sprite != 0 { sprite } else { below };
+            *out = color & 0x3F;
         }
     }
 
@@ -1974,37 +2004,72 @@ impl Ppu {
 
         let show_bg = self.mask & MASK_SHOW_BG != 0;
         let clip_left = self.mask & MASK_SHOW_BG_LEFT == 0;
-        // Line-buffer value for each colour (0-3) of each background palette:
-        // 0 for transparent colour 0, else the palette entry | opaque flag.
-        let mut palettes = [[0_u8; 4]; 4];
-        if show_bg {
-            for (palette, entry) in (0_u16..).zip(palettes.iter_mut()) {
-                let base = 0x3F00 + palette * 4;
-                for (color, slot) in (1_u16..).zip(entry.iter_mut().skip(1)) {
-                    *slot = self.read_palette(base + color) | BG_LINE_OPAQUE;
-                }
+        let mut x = x0;
+        if !show_bg {
+            self.bg_line.pixels[x..].fill(0);
+            return;
+        }
+        if x < 8 && clip_left {
+            self.bg_line.pixels[x..8].fill(0);
+            x = 8;
+        }
+        // Line-buffer value of colours 1-3 of each background palette,
+        // repeated in all eight bytes: the palette entry | opaque flag.
+        let mut palettes = [[0_u64; 3]; 4];
+        for (palette, entry) in (0_u16..).zip(palettes.iter_mut()) {
+            let base = 0x3F00 + palette * 4;
+            for (color, slot) in (1_u16..).zip(entry.iter_mut()) {
+                *slot = u64::from(self.read_palette(base + color) | BG_LINE_OPAQUE) * EVERY_BYTE;
             }
         }
-        let mut x = x0;
+
+        // `bg_tile_key` for the whole line: the row of tiles and everything
+        // derived from it are fixed, only the column moves.
+        let base_nt = usize::from(self.live_ctrl & 0x03);
+        let (nt_y, local_y) =
+            Self::vertical_position_from_scroll(base_nt >> 1, self.live_scroll_y, y);
+        let tile_y = local_y / 8;
+        // Start of the 1 KiB nametable left and right of the seam.
+        let tables = [0_u16, 1]
+            .map(|nt_x| self.nametable_index(0x2000 + (((nt_y as u16) << 1) | nt_x) * 0x400));
+        let pattern_row =
+            usize::from(self.live_ctrl & CTRL_BG_TABLE_ADDR != 0) * 0x1000 + local_y % 8;
+        let attr_row = 0x3C0 + tile_y / 4 * 8;
+        let attr_shift_y = tile_y % 4 / 2 * 4;
+        let chr = match &self.bg_chr {
+            Some(bg) => bg,
+            None => &self.live_chr,
+        };
+
+        // Pixel column in the two nametables side by side.
+        let mut world_x = (base_nt & 1) * 256 + x + usize::from(self.live_scroll_x);
         while x < FRAME_WIDTH {
-            if !show_bg || (x < 8 && clip_left) {
-                let end = if show_bg { 8 } else { FRAME_WIDTH };
-                self.bg_line.pixels[x..end].fill(0);
-                x = end;
+            let start = tables[world_x / 256 % 2];
+            let table = &self.nametable_ram[start..start + 0x400];
+            let tile_x = world_x % 256 / 8;
+            let fine = world_x % 8;
+            let pattern = usize::from(table[tile_y * 32 + tile_x]) * 16 + pattern_row;
+            let attr = table[attr_row + tile_x / 4];
+            let [c1, c2, c3] =
+                palettes[usize::from(attr >> (attr_shift_y + tile_x % 4 / 2 * 2)) % 4];
+            // Byte i is `0xFF` where the plane's bit of tile pixel i
+            // (0 = left) is set.
+            let low = PLANE_BYTES[usize::from(chr[pattern])] * 0xFF;
+            let high = PLANE_BYTES[usize::from(chr[pattern + 8])] * 0xFF;
+            let pixels = (low & !high & c1) | (high & !low & c2) | (low & high & c3);
+            let pixels = pixels.to_le_bytes();
+            if fine == 0 && x + 8 <= FRAME_WIDTH {
+                self.bg_line.pixels[x..x + 8].copy_from_slice(&pixels);
+                x += 8;
+                world_x += 8;
                 continue;
             }
-            let (key, fine) = self.bg_tile_key(x, y);
-            let (plane0, plane1, palette) = self.fetch_bg_tile_planes(key);
-            let lut = palettes[usize::from(palette)];
-            // Byte i of `indices` is the 2-bit colour of tile pixel i (0 = left).
-            let indices =
-                PLANE_BYTES[usize::from(plane0)] | (PLANE_BYTES[usize::from(plane1)] << 1);
-            let fine = usize::from(fine);
+            // The cut-off tile at either end of the line.
             let end = FRAME_WIDTH.min(x + 8 - fine);
-            for (px, column) in (x..end).zip(fine..) {
-                let color = (indices >> (column * 8)) as u8;
-                self.bg_line.pixels[px] = lut[usize::from(color)];
+            for (slot, &pixel) in self.bg_line.pixels[x..end].iter_mut().zip(&pixels[fine..]) {
+                *slot = pixel;
             }
+            world_x += end - x;
             x = end;
         }
     }
@@ -4047,6 +4112,46 @@ mod tests {
                 assert_eq!(row, expected.as_slice(), "seed {seed} y {y}");
             }
         }
+    }
+
+    /// Soundness of the core's deferred PPU stepping: no dot inside
+    /// `quiet_dots` moves the NMI latch or the frame counter, or leaves the
+    /// NMI edge closer than the horizon says.
+    #[test]
+    fn quiet_dots_hide_no_visible_change() {
+        for rendering in [0x00, 0x1E] {
+            let mut ppu = Ppu::new();
+            ppu.write_register(0x2000, 0x80);
+            ppu.write_register(0x2001, rendering);
+            let mut left = 0;
+            let mut deferred = 0_u32;
+            let mut stepped = 0_u32;
+            while ppu.frame_counter() < 4 {
+                let before = (ppu.nmi_pending(), ppu.frame_counter());
+                let quiet = ppu.quiet_dots();
+                assert!(quiet >= left, "the horizon never comes closer");
+                left = quiet.saturating_sub(1);
+                ppu.step_dot();
+                stepped += 1;
+                if quiet > 0 {
+                    deferred += 1;
+                    let after = (ppu.nmi_pending(), ppu.frame_counter());
+                    assert_eq!(after, before, "{}:{}", ppu.scanline(), ppu.dot());
+                    assert!(ppu.scanline() != PRE_RENDER_SCANLINE);
+                }
+                let _ = ppu.take_nmi_pending();
+            }
+            assert!(deferred * 100 > stepped * 99, "{deferred}/{stepped}");
+        }
+    }
+
+    /// The MMC2/MMC4 latch needs every fetch on its dot.
+    #[test]
+    fn chr_fetch_recording_leaves_no_quiet_dots() {
+        let mut ppu = Ppu::new();
+        assert!(ppu.quiet_dots() > 0);
+        ppu.set_chr_fetch_recording(true);
+        assert_eq!(ppu.quiet_dots(), 0);
     }
 
     /// `cpu_register_image` is `cpu_read_value` of each register, through

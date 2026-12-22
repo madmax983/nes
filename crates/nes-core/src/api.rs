@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::apu::{Apu, ApuSnapshot, DmcDmaRequest};
 use crate::cheat_codes::{CheatCode, CheatCodeError};
 use crate::cpu::{
-    Cpu, CpuBusAccess, CpuError, CpuMmioRead, CpuSnapshot, CpuWrite, MAX_READ_OVERRIDE_CYCLE,
+    Cpu, CpuBusAccess, CpuError, CpuMmioRead, CpuRegisters, CpuSnapshot, CpuWrite,
+    MAX_READ_OVERRIDE_CYCLE,
 };
 use crate::mapper::Mapper as _;
 use crate::mapper::{
@@ -22,7 +23,7 @@ use crate::mapper::{
     Fme7, Fme7State, Gxrom, GxromState, Mmc1, Mmc1State, Mmc2, Mmc2State, Mmc3, Mmc3State, Mmc4,
     Mmc4State, Mmc5, Mmc5State, Namco108, Namco108State, Nrom, PRG_SLOT_BYTES, Uxrom, UxromState,
 };
-use crate::ppu::{CHR_FETCH_BUF_LEN, DotSpan, Ppu, PpuSnapshot};
+use crate::ppu::{CHR_FETCH_BUF_LEN, DotSpan, PRE_RENDER_SCANLINE, Ppu, PpuSnapshot};
 use crate::rom::{InesRom, NametableMirroring, RomError, parse_ines};
 
 /// NES 2.0 submapper of mapper 4 for MMC3A-style ("alternate") IRQs.
@@ -583,6 +584,17 @@ impl LoadedMapper {
         }
     }
 
+    /// How many of the next PPU dots leave [`Self::irq_pending`] unchanged
+    /// while the CPU touches no register.
+    fn irq_quiet_dots(&self) -> u32 {
+        match self {
+            Self::Mmc3(mapper) => mapper.irq_quiet_dots(),
+            Self::Fme7(mapper) => mapper.irq_quiet_dots(),
+            Self::Mmc5(mapper) => mapper.irq_quiet_dots(),
+            _ => u32::MAX,
+        }
+    }
+
     /// Whether [`Self::on_ppu_dot`] or [`Self::take_chr_bg_dirty`] can do
     /// anything for this mapper. Must list every variant those two handle.
     #[must_use]
@@ -995,6 +1007,24 @@ pub struct NesCore {
     /// APU cycles the hardware has run but the APU has not stepped yet
     /// (ADR 0017). Always empty outside the stepping commands.
     apu_deferral: ApuDeferral,
+    /// PPU dots the hardware has run but the PPU (and the mapper's dot
+    /// hooks) have not stepped yet (ADR 0018). Always empty outside the
+    /// stepping commands.
+    ppu_deferral: PpuDeferral,
+}
+
+/// Deferred PPU stepping (ADR 0018): while no PPU dot changes anything the
+/// CPU can see ([`Ppu::quiet_dots`], [`LoadedMapper::irq_quiet_dots`]), the
+/// core lets the PPU fall behind and steps it in one batch when the horizon
+/// runs out, before any bus side effect or register image refresh, or at the
+/// end of a stepping command.
+#[derive(Debug, Clone, Copy, Default)]
+struct PpuDeferral {
+    /// Dots run by the hardware but not yet by the PPU.
+    debt: u32,
+    /// Dots, counted from the PPU's own position, during which deferring is
+    /// safe. Zero when not yet measured.
+    horizon: u32,
 }
 
 /// Deferred APU stepping (ADR 0017): while nothing the CPU can see in the
@@ -1067,6 +1097,7 @@ impl NesCore {
             chr_scratch: Box::new([0; CHR_8K_BYTES]),
             prg_ram_absent: false,
             apu_deferral: ApuDeferral::default(),
+            ppu_deferral: PpuDeferral::default(),
         }
     }
 
@@ -1104,6 +1135,7 @@ impl NesCore {
             core::ptr::write(&mut (*ptr).scratch_mmio_reads, Vec::new());
             core::ptr::write(&mut (*ptr).prg_ram_absent, false);
             core::ptr::write(&mut (*ptr).apu_deferral, ApuDeferral::default());
+            core::ptr::write(&mut (*ptr).ppu_deferral, PpuDeferral::default());
             // 8 KiB zeroed box via raw allocator (manual layout).
             let chr_size = CHR_8K_BYTES * core::mem::size_of::<u8>();
             let chr_layout =
@@ -1671,19 +1703,19 @@ impl NesCore {
                 return Ok(());
             }
             Command::StepCpu => {
-                let result = self.step_single_instruction();
-                self.flush_apu();
+                let result = self.step_single_instruction(ImageRefresh::Always);
+                self.catch_up_hardware();
                 result?;
                 return Ok(());
             }
             Command::StepScanline => {
                 let result = self.step_until_next_scanline();
-                self.flush_apu();
+                self.catch_up_hardware();
                 return result;
             }
             Command::StepFrame => {
                 let result = self.step_until_next_frame();
-                self.flush_apu();
+                self.catch_up_hardware();
                 return result;
             }
             Command::SetSpeed(speed) => {
@@ -1721,12 +1753,21 @@ impl NesCore {
         }
     }
 
-    fn step_single_instruction(&mut self) -> Result<u64, CoreError> {
-        // Sync before the CPU step so reads during execution see current PPU/APU state.
-        // No post-step sync is needed: the next call's pre-step sync will refresh the
-        // image before the CPU runs again, and nothing reads the image between iterations.
-        self.sync_ppu_register_image();
-        self.sync_mapper_expansion_image();
+    ///
+    /// Returns the instruction's cycles if it was pure: it changed nothing
+    /// but CPU registers (no store, stack or register access, interrupt or
+    /// `CLI`), so from the same CPU registers it would do exactly the same
+    /// again. DMC DMA stalls are not part of the count.
+    fn step_single_instruction(&mut self, refresh: ImageRefresh) -> Result<Option<u8>, CoreError> {
+        // Sync before the CPU step so reads during execution see current PPU/APU state,
+        // but only when the instruction can read the image: the sync needs the PPU
+        // caught up. No post-step sync is needed: nothing reads the image between
+        // iterations.
+        let refreshed = refresh == ImageRefresh::Always || self.cpu.next_may_access_registers();
+        if refreshed {
+            self.refresh_register_images();
+        }
+        let sp_before = self.cpu.sp();
         // The 6502 polls IRQ against the `I` flag as it was before `CLI`,
         // `SEI` and `PLP` change it (their effect is delayed one instruction);
         // every other instruction, `RTI` included, polls the updated flag.
@@ -1744,12 +1785,14 @@ impl NesCore {
         // bus cycle; the replay resumes at that cycle, as nothing before it
         // changes (see `nes-proof/src/status_read_rerun.rs`).
         let mut resume_cycle = 1_u8;
+        let mut pure_cycles = None;
         let mut poll = InterruptPoll::default();
-        let cpu_cycles = loop {
-            let (trace, cpu_cycles) = self
-                .cpu
-                .step_with_trace_and_cycles()
-                .map_err(CoreError::CpuStepFailed)?;
+        loop {
+            let (trace, cpu_cycles) = self.cpu.step_with_trace_and_cycles().map_err(|error| {
+                // The command ends here, so leave the images fresh.
+                self.refresh_register_images();
+                CoreError::CpuStepFailed(error)
+            })?;
             // When trace is disabled, `trace` is an empty String (no heap alloc) and
             // the bus_trace Vec is empty — skip the Option wrap and swap entirely.
             if trace.is_empty() {
@@ -1758,6 +1801,18 @@ impl NesCore {
                 self.last_cpu_trace = Some(trace);
                 self.last_cpu_bus_trace.clear();
                 self.cpu.swap_bus_trace(&mut self.last_cpu_bus_trace);
+            }
+
+            if !self.cpu.has_bus_side_effects() {
+                if !refreshed && opcode != 0x58 && !self.cpu.touched_memory_or_registers() {
+                    pure_cycles = Some(cpu_cycles);
+                }
+                poll = self.run_side_effect_free_cycles(
+                    cpu_cycles,
+                    Self::interrupt_poll_cycle(opcode, cpu_cycles),
+                    irq_may_be_taken,
+                );
+                break;
             }
 
             let mut writes = core::mem::take(&mut self.scratch_writes);
@@ -1782,19 +1837,17 @@ impl NesCore {
             self.scratch_writes = writes;
             self.scratch_mmio_reads = mmio_reads;
             match outcome {
-                ReplayOutcome::Done => break cpu_cycles,
+                ReplayOutcome::Done => break,
                 ReplayOutcome::Rerun { bus_cycle, value } => {
                     self.cpu.restore_registers(registers);
                     self.cpu.set_read_override(bus_cycle, value);
                     resume_cycle = bus_cycle;
                 }
             }
-        };
+        }
         if resume_cycle > 1 {
             self.cpu.clear_read_overrides();
         }
-
-        let cpu_cycles = u64::from(cpu_cycles);
 
         // An NMI edge after the poll point waits for the next instruction.
         let mut nmi_seen = poll.nmi;
@@ -1812,10 +1865,14 @@ impl NesCore {
         } else if nmi_seen && self.ppu.take_nmi_pending() {
             self.cpu.service_nmi();
             self.advance_hardware_cycles(INTERRUPT_SEQUENCE_CYCLES);
+            return Ok(None);
         } else if poll.irq && !Self::polled_interrupt_disable(opcode, i_before, &self.cpu) {
             self.run_irq_sequence();
+            return Ok(None);
         }
-        Ok(cpu_cycles)
+        // Pushes and pulls are the only instructions left to rule out, and
+        // each moves the stack pointer.
+        Ok(pure_cycles.filter(|_| self.cpu.sp() == sp_before))
     }
 
     /// The 7-cycle IRQ sequence. An NMI the CPU sees by cycle
@@ -1870,28 +1927,104 @@ impl NesCore {
 
     /// See [`LoadedMapper::irq_may_rise_within`] and
     /// [`Apu::irq_may_rise_within`].
-    fn irq_may_rise_within(&self, cycles: u8) -> bool {
+    fn irq_may_rise_within(&mut self, cycles: u8) -> bool {
         self.apu_irq_may_rise_within(cycles)
-            || self
-                .mapper
-                .as_ref()
-                .is_some_and(|mapper| mapper.irq_may_rise_within(cycles))
+            || (self.ppu_events_may_fall_within(cycles)
+                && self
+                    .mapper
+                    .as_ref()
+                    .is_some_and(|mapper| mapper.irq_may_rise_within(cycles)))
+    }
+
+    /// [`Ppu::nmi_may_rise_within`] for the hardware's position.
+    fn nmi_may_rise_within(&mut self, cycles: u8) -> bool {
+        self.ppu_events_may_fall_within(cycles) && self.ppu.nmi_may_rise_within(cycles)
+    }
+
+    /// Whether the next `cycles` CPU cycles could leave the PPU horizon. If
+    /// so the PPU is caught up first, so the caller can ask it (or the
+    /// mapper) directly; if not, no PPU or mapper event is in reach.
+    fn ppu_events_may_fall_within(&mut self, cycles: u8) -> bool {
+        let PpuDeferral { debt, horizon } = self.ppu_deferral;
+        if debt > 0 && debt + 3 * u32::from(cycles) <= horizon {
+            return false;
+        }
+        self.flush_ppu();
+        true
     }
 
     fn step_until_next_scanline(&mut self) -> Result<(), CoreError> {
         let start_scanline = self.ppu.scanline();
         while self.ppu.scanline() == start_scanline {
-            let _ = self.step_single_instruction()?;
+            let _ = self.step_single_instruction(ImageRefresh::Always)?;
+            self.flush_ppu();
         }
         Ok(())
     }
 
     fn step_until_next_frame(&mut self) -> Result<(), CoreError> {
         let start_frame = self.ppu.frame_counter();
+        // The frame counter only moves on the pre-render line, which is never
+        // deferred (`Ppu::quiet_dots`), so the lagging PPU answers this.
+        let mut idle_loop: Option<LoopHead> = None;
         while self.ppu.frame_counter() == start_frame {
-            let _ = self.step_single_instruction()?;
+            // The image stays readable after the command
+            // (`NesCore::read_memory`) as the last instruction saw it. That
+            // instruction starts on the pre-render line: earlier ones are too
+            // short to reach the end of it, except the `$4014` writes, which
+            // refresh the image anyway.
+            let refresh = if self.ppu.scanline() == PRE_RENDER_SCANLINE {
+                ImageRefresh::Always
+            } else {
+                ImageRefresh::WhenRead
+            };
+            let pc = self.cpu.pc();
+            let Some(cycles) = self.step_single_instruction(refresh)? else {
+                idle_loop = None;
+                continue;
+            };
+            if let Some(LoopHead { round_cycles, .. }) = &mut idle_loop {
+                *round_cycles += u64::from(cycles);
+            }
+            if self.cpu.pc() <= pc {
+                let registers = self.cpu.registers();
+                if let Some(head) = idle_loop.take_if(|head| head.registers == registers) {
+                    self.skip_idle_loop(head.round_cycles);
+                } else {
+                    idle_loop = Some(LoopHead {
+                        registers,
+                        round_cycles: 0,
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Runs whole rounds of an idle loop (`JMP` to itself, or polling a RAM
+    /// flag until the NMI handler sets it) without executing them, as many as
+    /// fit before the next hardware event (ADR 0018).
+    ///
+    /// The caller has seen one round of `period` cycles made of pure
+    /// instructions (see [`Self::step_single_instruction`]) end with the CPU
+    /// registers it began with. Nothing else feeds the CPU, so every further
+    /// round is the same until an interrupt, and none can be taken inside
+    /// both horizons.
+    fn skip_idle_loop(&mut self, period: u64) {
+        if self.ppu.nmi_pending() {
+            return;
+        }
+        // A high line is only ignored while `I` is set, and stays so: a pure
+        // round has no `CLI`, `PLP` or `RTI`.
+        if self.irq_line() && !self.cpu.interrupt_disable() {
+            return;
+        }
+        let apu_room = self.apu_deferral.horizon - self.apu_deferral.debt;
+        let ppu_room = u64::from((self.ppu_deferral.horizon - self.ppu_deferral.debt) / 3);
+        let rounds = apu_room.min(ppu_room) / period;
+        if rounds > 0 {
+            self.advance_hardware_cycles(rounds * period);
+        }
     }
 
     fn reset_runtime(&mut self) {
@@ -2387,6 +2520,36 @@ impl NesCore {
         self.ppu.set_mirroring(mirroring);
     }
 
+    /// [`Self::replay_cpu_bus_side_effects`] for an instruction without any:
+    /// runs its `cpu_cycles` in one burst when the poll result is known up
+    /// front, else splits the burst at `poll_cycle`.
+    fn run_side_effect_free_cycles(
+        &mut self,
+        cpu_cycles: u8,
+        poll_cycle: u8,
+        poll_irq: bool,
+    ) -> InterruptPoll {
+        // With no register access in this instruction nothing can clear an
+        // IRQ source (they are all acknowledged by register accesses),
+        // so a line that is already high stays high, and a low line only
+        // needs the sample split when a source could rise this soon.
+        // NMI likewise only rises at the vblank edge without a write.
+        let irq_split = poll_irq && !self.irq_line() && self.irq_may_rise_within(cpu_cycles);
+        let nmi_split = !self.ppu.nmi_pending() && self.nmi_may_rise_within(cpu_cycles);
+        if !(irq_split || nmi_split) || poll_cycle == 0 {
+            let poll = InterruptPoll {
+                irq: poll_irq && self.irq_line(),
+                nmi: true,
+            };
+            self.advance_hardware_cycles(u64::from(cpu_cycles));
+            return poll;
+        }
+        self.advance_hardware_cycles(u64::from(poll_cycle - 1));
+        let poll = self.advance_cycle_polling_interrupts(poll_irq);
+        self.advance_hardware_cycles(u64::from(cpu_cycles - poll_cycle));
+        poll
+    }
+
     /// Runs the instruction's `cpu_cycles` of hardware time with its bus side
     /// effects on their cycles, from bus cycle `resume_cycle` on (the cycles
     /// before it already ran), and samples the interrupt lines into `poll`
@@ -2411,29 +2574,7 @@ impl NesCore {
             total: cpu_cycles,
             poll: poll_cycle,
         } = cycles;
-        if writes.is_empty() && mmio_reads.is_empty() {
-            // With no bus access in this instruction nothing can clear an
-            // IRQ source (they are all acknowledged by register accesses),
-            // so a line that is already high stays high, and a low line only
-            // needs the sample split when a source could rise this soon.
-            // NMI likewise only rises at the vblank edge without a write.
-            let irq_split = poll_irq && !self.irq_line() && self.irq_may_rise_within(cpu_cycles);
-            let nmi_split = !self.ppu.nmi_pending() && self.ppu.nmi_may_rise_within(cpu_cycles);
-            if !(irq_split || nmi_split) || poll_cycle == 0 {
-                *poll = InterruptPoll {
-                    irq: poll_irq && self.irq_line(),
-                    nmi: true,
-                };
-                self.advance_hardware_cycles(u64::from(cpu_cycles));
-                return ReplayOutcome::Done;
-            }
-            self.advance_hardware_cycles(u64::from(poll_cycle - 1));
-            *poll = self.advance_cycle_polling_interrupts(poll_irq);
-            self.advance_hardware_cycles(u64::from(cpu_cycles - poll_cycle));
-            return ReplayOutcome::Done;
-        }
-
-        let nmi_edge_possible = self.ppu.nmi_may_rise_within(cpu_cycles);
+        let nmi_edge_possible = self.nmi_may_rise_within(cpu_cycles);
         // Side effects before `resume_cycle` were applied by an earlier run.
         let mut write_index = writes
             .iter()
@@ -2522,7 +2663,7 @@ impl NesCore {
         // and cannot rise this cycle stays low. Either way the sample needs
         // no split.
         let irq_settled = !poll_irq || self.irq_line() || !self.irq_may_rise_within(1);
-        let nmi_settled = self.ppu.nmi_pending() || !self.ppu.nmi_may_rise_within(1);
+        let nmi_settled = self.ppu.nmi_pending() || !self.nmi_may_rise_within(1);
         if irq_settled && nmi_settled {
             let poll = InterruptPoll {
                 irq: poll_irq && self.irq_line(),
@@ -2531,7 +2672,7 @@ impl NesCore {
             self.advance_hardware_cycles(1);
             return poll;
         }
-        self.flush_apu();
+        self.catch_up_hardware();
         self.scheduler.advance_by(1);
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
         let apu_irq = self.apu.irq_pending();
@@ -2562,6 +2703,11 @@ impl NesCore {
     }
 
     fn apply_cpu_write_side_effect(&mut self, addr: u16, value: u8) {
+        if addr < 0x2000 {
+            // Work RAM: the CPU's own write already did everything.
+            return;
+        }
+        self.flush_ppu();
         let remap_needed = if addr >= 0x8000 {
             if let Some(mapper) = self.mapper.as_mut() {
                 // Persist CHR-RAM writes made through PPUDATA before bank remapping.
@@ -2728,6 +2874,14 @@ impl NesCore {
         hash
     }
 
+    /// Brings the register part of the CPU image up to date with the
+    /// hardware's current cycle.
+    fn refresh_register_images(&mut self) {
+        self.flush_ppu();
+        self.sync_ppu_register_image();
+        self.sync_mapper_expansion_image();
+    }
+
     fn sync_ppu_register_image(&mut self) {
         self.cpu
             .write_ppu_register_image(&self.ppu.cpu_register_image());
@@ -2743,15 +2897,19 @@ impl NesCore {
     /// and the APU status (`$4015`: frame IRQ, length counters, DMC), which
     /// change on hardware cycles inside an instruction. `None` for every
     /// other address, whose image value from the instruction start stands.
-    fn cycle_exact_register(&self, addr: u16) -> Option<u8> {
+    fn cycle_exact_register(&mut self, addr: u16) -> Option<u8> {
         match addr {
-            0x2002 => Some(self.ppu.cpu_read_value(0x2002)),
+            0x2002 => {
+                self.flush_ppu();
+                Some(self.ppu.cpu_read_value(0x2002))
+            }
             0x4015 => Some(self.apu.peek_status()),
             _ => None,
         }
     }
 
     fn apply_cpu_read_side_effect(&mut self, addr: u16, value: u8) {
+        self.flush_ppu();
         if matches!(addr, 0x2002 | 0x2004 | 0x2007) {
             self.ppu.on_register_read(addr, value);
         }
@@ -2808,12 +2966,6 @@ impl NesCore {
         // per-cycle calls but avoids 5 wrapping_add operations per CPU cycle.
         // One CPU cycle = 1 APU cycle = 3 PPU cycles.
         self.scheduler.advance_by(cycles);
-        // The mapper variant cannot change inside a hardware burst, so decide
-        // once whether it needs the per-dot callback at all (only MMC3, FME-7
-        // and MMC5 do); every other mapper skips two enum dispatches per dot.
-        let dot_hooks = self.mapper_has_ppu_dot_hooks();
-        let chr_fetches = self.ppu.records_chr_fetches();
-
         let deferral = &mut self.apu_deferral;
         if deferral.horizon == 0 && deferral.debt == 0 {
             deferral.horizon = self.apu.observable_quiet_cycles();
@@ -2823,7 +2975,7 @@ impl NesCore {
             // no DMC DMA starts, so the APU can catch up later.
             deferral.debt += cycles;
             // In range: the longest burst is an OAM DMA stall (514 cycles).
-            self.step_dots_for_cycles((cycles * 3) as u32, chr_fetches, dot_hooks);
+            self.run_ppu_dots((cycles * 3) as u32);
             return;
         }
         self.flush_apu();
@@ -2839,16 +2991,54 @@ impl NesCore {
             let (ran, dmc_request) = self.apu.step_cycles(remaining, self.paused);
             remaining -= ran;
             // In range: the longest burst is an OAM DMA stall (514 cycles).
-            self.step_dots_for_cycles((ran * 3) as u32, chr_fetches, dot_hooks);
+            self.run_ppu_dots((ran * 3) as u32);
             if let Some(request) = dmc_request {
                 self.apply_dmc_dma_request(request);
             }
         }
     }
 
-    /// Runs `dots` PPU dots with the mapper hooks they need.
-    fn step_dots_for_cycles(&mut self, dots: u32, chr_fetches: bool, dot_hooks: bool) {
-        if chr_fetches {
+    /// Runs `dots` PPU dots of hardware time: later, if nothing the CPU sees
+    /// changes over them (see [`PpuDeferral`]), else now.
+    fn run_ppu_dots(&mut self, dots: u32) {
+        if self.ppu_deferral.debt == 0 && self.ppu_deferral.horizon == 0 {
+            let mapper_quiet = self
+                .mapper
+                .as_ref()
+                .map_or(u32::MAX, LoadedMapper::irq_quiet_dots);
+            self.ppu_deferral.horizon = self.ppu.quiet_dots().min(mapper_quiet);
+        }
+        let deferral = &mut self.ppu_deferral;
+        if deferral.debt + dots <= deferral.horizon {
+            deferral.debt += dots;
+            return;
+        }
+        self.flush_ppu();
+        self.step_dots_now(dots);
+    }
+
+    /// Steps the PPU through its deferred dots (see [`PpuDeferral`]) and
+    /// forgets the horizon, which the next burst measures afresh.
+    fn flush_ppu(&mut self) {
+        let debt = core::mem::take(&mut self.ppu_deferral).debt;
+        if debt > 0 {
+            self.step_dots_now(debt);
+        }
+    }
+
+    /// Pays every hardware debt, so all components are at the same cycle.
+    fn catch_up_hardware(&mut self) {
+        self.flush_ppu();
+        self.flush_apu();
+    }
+
+    /// Steps `dots` PPU dots with the mapper hooks they need.
+    fn step_dots_now(&mut self, dots: u32) {
+        // The mapper variant cannot change inside a hardware burst, so decide
+        // once whether it needs the per-dot callback at all (only MMC3, FME-7
+        // and MMC5 do); every other mapper skips two enum dispatches per dot.
+        let dot_hooks = self.mapper_has_ppu_dot_hooks();
+        if self.ppu.records_chr_fetches() {
             // The MMC2/MMC4 CHR latch reacts to individual pattern
             // fetches, so it interleaves with every dot.
             for _ in 0..dots {
@@ -2992,6 +3182,7 @@ impl NesCore {
     }
 
     fn apply_dmc_dma_request(&mut self, request: DmcDmaRequest) {
+        self.flush_ppu();
         let sample = self.cpu.read_byte(request.addr);
         self.apu.load_dmc_sample(sample);
         let dot_hooks = self.mapper_has_ppu_dot_hooks();
@@ -3015,6 +3206,7 @@ impl NesCore {
     }
 
     fn run_oam_dma(&mut self, page: u8) {
+        self.flush_ppu();
         let mut bytes = [0_u8; 256];
         let base = u16::from(page) << 8;
         if (0x20..0x40).contains(&page) {
@@ -4122,6 +4314,25 @@ const INTERRUPT_HIJACK_CYCLE: u8 = 4;
 struct InstructionCycles {
     total: u8,
     poll: u8,
+}
+
+/// When [`NesCore::step_single_instruction`] refreshes the register part of
+/// the CPU's memory image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageRefresh {
+    /// Before the instruction, whatever it is.
+    Always,
+    /// Only if the instruction may read the image
+    /// ([`Cpu::next_may_access_registers`]).
+    WhenRead,
+}
+
+/// The CPU at the target of a backward jump, a candidate idle loop head.
+#[derive(Debug, Clone, Copy)]
+struct LoopHead {
+    registers: CpuRegisters,
+    /// CPU cycles of the instructions run since.
+    round_cycles: u64,
 }
 
 /// Interrupt lines as the 6502 sampled them during an instruction.

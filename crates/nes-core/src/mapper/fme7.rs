@@ -233,6 +233,19 @@ impl Fme7 {
             && self.irq_counter <= u16::from(cycles)
     }
 
+    /// How many of the next PPU dots leave [`Self::irq_pending`] unchanged
+    /// while the CPU does not touch the mapper (ADR 0018): the flag rises on
+    /// the counter clock after the one that reaches zero, and `3 * n` dots
+    /// clock it at most `n` times (`sub_cycle` is below 3).
+    #[must_use]
+    pub fn irq_quiet_dots(&self) -> u32 {
+        let counting = self.irq_control & IRQ_COUNTER_ENABLE != 0;
+        if self.irq_control & IRQ_ENABLE == 0 || !counting || self.irq_pending {
+            return u32::MAX;
+        }
+        u32::from(self.irq_counter) * u32::from(DOTS_PER_CPU_CYCLE)
+    }
+
     /// Advances the FME-7 IRQ counter for a single PPU dot.
     ///
     /// The counter is CPU-cycle clocked, but this core only exposes a per-PPU-dot
@@ -691,5 +704,32 @@ mod tests {
         let mut off = Fme7::from_prg_chr(prg_with_bank_markers(4), chr_with_bank_markers(8));
         select(&mut off, 0xD, IRQ_COUNTER_ENABLE);
         assert!(!off.irq_may_rise_within(7), "IRQ disabled");
+    }
+
+    /// The core defers exactly up to the cycle that sets the flag: never
+    /// past it, and by at most one CPU cycle less.
+    #[test]
+    fn irq_quiet_dots_end_just_before_the_irq() {
+        for counter in 0..=40u8 {
+            for sub_dots in 0..3 {
+                let mut m = Fme7::from_prg_chr(prg_with_bank_markers(4), chr_with_bank_markers(8));
+                for _ in 0..sub_dots {
+                    m.on_ppu_dot(0, 0, false, 0);
+                }
+                select(&mut m, 0xE, counter);
+                select(&mut m, 0xF, 0);
+                assert_eq!(m.irq_quiet_dots(), u32::MAX, "IRQ disabled");
+                select(&mut m, 0xD, IRQ_COUNTER_ENABLE | IRQ_ENABLE);
+                for _ in 0..m.irq_quiet_dots() {
+                    m.on_ppu_dot(0, 0, false, 0);
+                    assert!(!m.irq_pending(), "counter {counter} sub {sub_dots}");
+                }
+                for _ in 0..3 {
+                    m.on_ppu_dot(0, 0, false, 0);
+                }
+                assert!(m.irq_pending(), "counter {counter} sub {sub_dots}");
+                assert_eq!(m.irq_quiet_dots(), u32::MAX, "stays until acknowledged");
+            }
+        }
     }
 }
