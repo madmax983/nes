@@ -1186,8 +1186,9 @@ impl Apu {
         let frame_irq = !self.frame_mode_5
             && !self.frame_irq_inhibit
             && self.frame_cycle.saturating_add(u16::from(cycles)) >= FRAME_STEP_4_IRQ;
-        // A DMC IRQ rises when the last sample byte is fetched.
-        let dmc_irq = self.dmc.irq_enabled && self.dmc.bytes_remaining <= 1;
+        // A DMC IRQ rises when the last sample byte is fetched, and just
+        // after `$4015` starts a sample one instruction can see two fetches.
+        let dmc_irq = self.dmc.irq_enabled && self.dmc.bytes_remaining <= 2;
         frame_irq || dmc_irq
     }
 

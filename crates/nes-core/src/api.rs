@@ -2534,8 +2534,9 @@ impl NesCore {
         // so a line that is already high stays high, and a low line only
         // needs the sample split when a source could rise this soon.
         // NMI likewise only rises at the vblank edge without a write.
-        let irq_split = poll_irq && !self.irq_line() && self.irq_may_rise_within(cpu_cycles);
-        let nmi_split = !self.ppu.nmi_pending() && self.nmi_may_rise_within(cpu_cycles);
+        let reach = cpu_cycles + MAX_DMC_STALL_CYCLES;
+        let irq_split = poll_irq && !self.irq_line() && self.irq_may_rise_within(reach);
+        let nmi_split = !self.ppu.nmi_pending() && self.nmi_may_rise_within(reach);
         if !(irq_split || nmi_split) || poll_cycle == 0 {
             let poll = InterruptPoll {
                 irq: poll_irq && self.irq_line(),
@@ -2574,7 +2575,7 @@ impl NesCore {
             total: cpu_cycles,
             poll: poll_cycle,
         } = cycles;
-        let nmi_edge_possible = self.nmi_may_rise_within(cpu_cycles);
+        let nmi_edge_possible = self.nmi_may_rise_within(cpu_cycles + MAX_DMC_STALL_CYCLES);
         // Side effects before `resume_cycle` were applied by an earlier run.
         let mut write_index = writes
             .iter()
@@ -4302,6 +4303,17 @@ const INTERRUPT_POLL_DOT: u32 = 1;
 
 /// CPU cycles of the `BRK` / IRQ / NMI sequence.
 const INTERRUPT_SEQUENCE_CYCLES: u64 = 7;
+
+/// The most CPU cycles DMC sample fetches can add to one instruction, during
+/// which the PPU and the mapper run on. A fetch stalls for 4 cycles, and
+/// there are at most two: after `$4015` starts a sample the first byte can
+/// move to the shift register at once, but the next one takes 8 output
+/// clocks of at least 54 cycles.
+///
+/// Whether an interrupt can rise during an instruction must count them.
+/// Otherwise an edge that only the stall brings into the instruction is
+/// taken at its end, even when the CPU polled before the stall.
+const MAX_DMC_STALL_CYCLES: u8 = 8;
 
 /// Cycle of a `BRK` or IRQ sequence (1-based) on which the CPU last looks
 /// at the NMI latch before fetching the vector: an NMI seen then makes it

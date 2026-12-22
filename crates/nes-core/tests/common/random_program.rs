@@ -38,16 +38,7 @@ impl Rng {
     }
 }
 
-/// Whether the program may start DMC sample playback.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Dmc {
-    Allowed,
-    /// No write can set the DMC bit of `$4015`.
-    Never,
-}
-
 struct Assembler {
-    dmc: Dmc,
     code: Vec<u8>,
     rng: Rng,
     mapper: u8,
@@ -66,15 +57,6 @@ impl Assembler {
     fn store(&mut self, addr: u16, value: u8) {
         self.bytes(&[0xA9, value]); // LDA #
         self.absolute(0x8D, addr); // STA abs
-    }
-
-    /// `targets` less its last entry (the one that reaches `$4015`) if the
-    /// DMC must stay off.
-    fn without_dmc_target<'a>(&self, targets: &'a [u16]) -> &'a [u16] {
-        match self.dmc {
-            Dmc::Allowed => targets,
-            Dmc::Never => &targets[..targets.len() - 1],
-        }
     }
 
     fn write_register(&mut self) -> u16 {
@@ -152,8 +134,7 @@ impl Assembler {
         match self.rng.below(22) {
             0..=3 => {
                 let addr = self.write_register();
-                let dmc_start = addr == 0x4015 && self.dmc == Dmc::Never;
-                self.store(addr, if dmc_start { value & 0x0F } else { value });
+                self.store(addr, value);
             }
             4 | 5 => {
                 let addr = self.rng.pick(&READ_REGISTERS);
@@ -164,14 +145,14 @@ impl Assembler {
                 // Indexed, sometimes carrying from $1Fxx into the registers.
                 self.bytes(&[0xA2, value, 0xA0, value ^ 0x07]); // LDX #, LDY #
                 let bases = [0x1FF9, 0x2000, 0x1F80, 0x3F07, 0x5200, 0x4010];
-                let base = self.rng.pick(self.without_dmc_target(&bases));
+                let base = self.rng.pick(&bases);
                 let opcode = self.rng.pick(&[0xBD, 0xB9, 0x9D, 0x99, 0x1D, 0xFE, 0x3F]);
                 self.absolute(opcode, base);
             }
             7 => {
                 // Through a zero-page pointer at $20.
                 let targets = [0x1FFE, 0x2002, 0x2000, 0x0300, 0x4015];
-                let target = self.rng.pick(self.without_dmc_target(&targets));
+                let target = self.rng.pick(&targets);
                 let [low, high] = u16::to_le_bytes(target);
                 self.bytes(&[0xA9, low, 0x85, 0x20, 0xA9, high, 0x85, 0x21]);
                 self.bytes(&[0xA0, value & 7, 0xA2, 0x05]);
@@ -183,7 +164,7 @@ impl Assembler {
             8 => {
                 // Read-modify-write of a register or RAM.
                 let targets = [0x2007, 0x2002, 0x0310, 0x0010, 0x4015];
-                let addr = self.rng.pick(self.without_dmc_target(&targets));
+                let addr = self.rng.pick(&targets);
                 let opcode = self.rng.pick(&[0xEE, 0xCE, 0x0E, 0x4E]);
                 self.absolute(opcode, addr);
             }
@@ -235,7 +216,7 @@ impl Assembler {
                 // Rendering on: most of the frame time should draw.
                 self.store(0x2001, value | 0x18);
             }
-            20 if self.dmc == Dmc::Allowed => {
+            20 => {
                 // A looping DMC sample.
                 self.store(0x4010, 0x40 | (value & 0x8F));
                 self.store(0x4013, value & 0x03);
@@ -252,9 +233,8 @@ impl Assembler {
 
 /// An iNES ROM for `mapper` with a random program: every 8 KiB PRG bank holds
 /// the same code, so bank switches never pull it away.
-pub fn random_rom(mapper: u8, seed: u64, dmc: Dmc) -> Vec<u8> {
+pub fn random_rom(mapper: u8, seed: u64) -> Vec<u8> {
     let mut asm = Assembler {
-        dmc,
         code: Vec::new(),
         rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(mapper) ^ 0x5DEE_CE66),
         mapper,

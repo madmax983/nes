@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::random_program::{Dmc, random_rom};
+use common::random_program::random_rom;
 use nes_core::{Button, Command, CoreError, NesCore};
 
 const FRAMES: u32 = 6;
@@ -30,11 +30,7 @@ fn register_image(core: &NesCore) -> Vec<u8> {
 }
 
 fn assert_same_machine(mapper: u8, seed: u64) {
-    // Without DMC playback: when a sample fetch stalls the CPU into the
-    // vblank edge, the two step modes can take the NMI one instruction apart
-    // (they did before ADR 0018 too). `frame_steps_match_the_recorded_output`
-    // covers programs with it.
-    let rom = random_rom(mapper, seed, Dmc::Never);
+    let rom = random_rom(mapper, seed);
     let mut deferred = NesCore::new();
     deferred.load_ines_rom(&rom).expect("ROM should load");
     let mut stepped = deferred.clone();
@@ -73,7 +69,7 @@ fn assert_same_machine(mapper: u8, seed: u64) {
 }
 
 fn assert_mapper(mapper: u8) {
-    for seed in 0..25 {
+    for seed in 0..150 {
         assert_same_machine(mapper, seed);
     }
 }
@@ -115,7 +111,7 @@ fn random_programs_take_interrupts_and_draw() {
     for mapper in [0, 4, 5, 69] {
         for seed in 0..25 {
             let mut core = NesCore::new();
-            core.load_ines_rom(&random_rom(mapper, seed, Dmc::Allowed))
+            core.load_ines_rom(&random_rom(mapper, seed))
                 .expect("ROM should load");
             for _ in 0..FRAMES {
                 core.execute(Command::StepFrame).expect("frame");
@@ -133,17 +129,19 @@ fn random_programs_take_interrupts_and_draw() {
 
 /// Output of random programs, DMC playback included, recorded from the core
 /// before ADR 0018 (PR #1538): deferring the PPU and skipping idle loops
-/// changed no pixel, sample, register or RAM byte. If a deliberate accuracy
+/// changed no pixel, sample, register or RAM byte. Mappers 0, 4, 5 and 9 were
+/// re-recorded when interrupt polling began to count DMC stalls (ADR 0019),
+/// which moves an NMI by one instruction in a few of the programs. If a deliberate accuracy
 /// fix changes these, re-record with
 /// `NES_PRINT_GOLDEN=1 cargo test -p nes-core --test deferred_stepping -- --nocapture`.
 #[test]
 fn frame_steps_match_the_recorded_output() {
     const RECORDED: [(u8, u64); 6] = [
-        (0, 0x34db_efe8_870d_b7e6),
+        (0, 0x67f1_6fb0_286b_67cc),
         (1, 0x5bd7_eea6_938b_7e26),
-        (4, 0x686e_2d96_e766_37f0),
-        (5, 0xc98e_076c_7ad7_152d),
-        (9, 0xd397_1613_1695_b6dd),
+        (4, 0xd6b3_98c2_5c18_a1f8),
+        (5, 0x6dfe_1dba_3880_f42d),
+        (9, 0xda3d_e647_0d26_afc8),
         (69, 0x9a7a_35e8_9a91_9b54),
     ];
     for (mapper, recorded) in RECORDED {
@@ -153,7 +151,7 @@ fn frame_steps_match_the_recorded_output() {
         };
         for seed in 100..125 {
             let mut core = NesCore::new();
-            core.load_ines_rom(&random_rom(mapper, seed, Dmc::Allowed))
+            core.load_ines_rom(&random_rom(mapper, seed))
                 .expect("ROM should load");
             for _ in 0..FRAMES {
                 core.execute(Command::StepFrame).expect("frame");

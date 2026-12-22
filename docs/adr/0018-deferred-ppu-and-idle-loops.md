@@ -110,11 +110,8 @@ last two MMC3 numbers.
   must bound `quiet_dots` or `irq_quiet_dots`. New code in `api.rs` that
   reads or changes the PPU inside a stepping command must call `flush_ppu`
   first.
-- **Known, not changed here:** when a DMC sample fetch stalls the CPU into
-  the vblank edge, `StepFrame` and `StepCpu` can take the NMI one instruction
-  apart, because `nmi_may_rise_within` does not count the stall. Trunk did
-  this before this change. The step-mode comparison therefore runs without
-  DMC playback; the recorded-output test covers it.
+- Writing the step-mode comparison exposed an older difference between
+  `StepFrame` and `StepCpu` around DMC stalls. ADR 0019 fixes it.
 
 ## How to re-measure
 
