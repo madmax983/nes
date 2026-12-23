@@ -798,6 +798,29 @@ impl Mmc5 {
             && self.scanline_counter.wrapping_add(1) == u16::from(self.irq_scanline)
     }
 
+    /// How many of the next PPU dots leave [`Self::irq_pending`] unchanged
+    /// while the CPU touches neither the mapper nor the PPU (ADR 0018).
+    ///
+    /// The flag rises only on dot 0 of a line, and 340 dots (the shortest
+    /// line) hold at most one dot 0.
+    #[must_use]
+    pub fn irq_quiet_dots(&self) -> u32 {
+        if !self.irq_enabled || self.irq_pending {
+            return u32::MAX;
+        }
+        let lines_before_match = if self.in_frame {
+            u16::from(self.irq_scanline).saturating_sub(self.scanline_counter)
+        } else {
+            0
+        };
+        match lines_before_match {
+            // Out of frame, or past the target: the next dot 0 cannot match,
+            // as entering a frame restarts the count at 0.
+            0 => 340,
+            lines => (u32::from(lines) - 1) * 340,
+        }
+    }
+
     /// [`Self::on_ppu_dot`] for each of dots `first..=last` of one scanline.
     /// Only dot 0 (which can only be `first`) moves the scanline counter;
     /// every other dot just re-latches `rendering_enabled` and the 8x16 flag,
@@ -1329,5 +1352,30 @@ mod tests {
             }
         }
         assert_eq!(predicted, 1);
+    }
+
+    /// Soundness of the core's deferred dots: the scanline IRQ never fires
+    /// inside `irq_quiet_dots`, over whole frames.
+    #[test]
+    fn irq_quiet_dots_hide_no_irq() {
+        for target in [0, 1, 2, 100, 239, 255] {
+            let mut m = Mmc5::new(8, 8);
+            m.write_expansion(0x5203, target);
+            m.write_expansion(0x5204, 0x80);
+            let mut quiet = 0;
+            for position in 0..3 * 262 * 341_u32 {
+                quiet = m.irq_quiet_dots().max(quiet);
+                let (line, dot) = (position / 341 % 262, position % 341);
+                m.on_ppu_dot(line as u16, dot as u16, true, 0);
+                if quiet > 0 {
+                    assert!(!m.irq_pending(), "target {target} at {line}:{dot}");
+                    quiet -= 1;
+                }
+                if m.irq_pending() {
+                    break;
+                }
+            }
+            assert_eq!(m.irq_pending(), (1..240).contains(&target), "{target}");
+        }
     }
 }

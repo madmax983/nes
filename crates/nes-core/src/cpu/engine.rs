@@ -35,6 +35,51 @@ const CPU_BASE_CYCLES: [u8; 256] = [
     2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
 ];
 
+/// First page of the register part of the memory image (`$2000-$5FFF`).
+const REGISTER_FIRST_PAGE: u8 = 0x20;
+/// Last page of the register part of the memory image.
+const REGISTER_LAST_PAGE: u8 = 0x5F;
+
+const fn is_register_page(page: u16) -> bool {
+    REGISTER_FIRST_PAGE as u16 <= page && page <= REGISTER_LAST_PAGE as u16
+}
+
+/// Where an opcode's data accesses can land, for
+/// [`Cpu::next_may_access_registers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperandReach {
+    /// No data access outside zero page, the stack and the vectors.
+    Never,
+    /// `abs`, `abs,X`, `abs,Y` and the `JMP (abs)` pointer.
+    Absolute,
+    /// `(zp,X)`.
+    IndirectX,
+    /// `(zp),Y`.
+    IndirectY,
+    /// SHA/SHX/SHY/TAS: a page cross replaces the high byte of the address.
+    Always,
+}
+
+const OPERAND_REACH: [OperandReach; 256] = {
+    let mut table = [OperandReach::Never; 256];
+    let mut opcode = 0;
+    while opcode < 256 {
+        table[opcode] = match opcode {
+            0x93 | 0x9B | 0x9C | 0x9E | 0x9F => OperandReach::Always,
+            // JMP abs and branches only move PC.
+            0x4C => OperandReach::Never,
+            _ => match opcode & 0x1F {
+                0x01 | 0x03 => OperandReach::IndirectX,
+                0x11 | 0x13 => OperandReach::IndirectY,
+                0x0C..=0x0F | 0x19 | 0x1B..=0x1F => OperandReach::Absolute,
+                _ => OperandReach::Never,
+            },
+        };
+        opcode += 1;
+    }
+    table
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// CPU instruction execution errors.
 pub enum CpuError {
@@ -344,6 +389,57 @@ impl Cpu {
         self.bus_trace.borrow_mut().clear();
         self.bus_cycle.set(0);
         self.clear_read_overrides();
+    }
+
+    /// Whether the next instruction could read the part of the memory image
+    /// that the outer core refreshes from the hardware
+    /// (`$2000-$5FFF`: PPU, APU, controller and expansion registers), or
+    /// write `$4014`, whose DMA may read it.
+    ///
+    /// Looks at the instruction's bytes and, for the indirect modes, its
+    /// pointer. Conservative: `true` may be wrong, `false` never is (checked
+    /// against the bus trace by `register_access_prediction_is_sound`).
+    #[must_use]
+    pub fn next_may_access_registers(&self) -> bool {
+        let pc = self.pc;
+        // An instruction is at most three bytes, so one that reaches into
+        // the registers starts or ends there.
+        if is_register_page(pc >> 8) || is_register_page(pc.wrapping_add(2) >> 8) {
+            return true;
+        }
+        let operand = |offset: u16| self.peek(pc.wrapping_add(offset));
+        let reach = OPERAND_REACH[usize::from(self.peek(pc))];
+        // Tested on its own: this is most instructions, and a compare costs
+        // less than the jump table of the `match`.
+        if reach == OperandReach::Never {
+            return false;
+        }
+        let page = match reach {
+            OperandReach::Never => return false,
+            OperandReach::Always => return true,
+            OperandReach::Absolute => operand(2),
+            OperandReach::IndirectX => {
+                self.peek(u16::from(operand(1).wrapping_add(self.x).wrapping_add(1)))
+            }
+            OperandReach::IndirectY => self.peek(u16::from(operand(1).wrapping_add(1))),
+        };
+        // An index can carry `$1Fxx` into `$20xx`.
+        page == REGISTER_FIRST_PAGE - 1 || is_register_page(u16::from(page))
+    }
+
+    /// Whether the last instruction had a bus access the outer core must act
+    /// on: an MMIO read or a write above work RAM. Work-RAM writes are
+    /// complete once they are in the memory image.
+    #[must_use]
+    pub fn has_bus_side_effects(&mut self) -> bool {
+        !self.mmio_reads.get_mut().is_empty() || self.writes.iter().any(|w| w.addr >= 0x2000)
+    }
+
+    /// Whether the last instruction stored to memory (the stack aside) or
+    /// read an MMIO register.
+    #[must_use]
+    pub fn touched_memory_or_registers(&mut self) -> bool {
+        !self.mmio_reads.get_mut().is_empty() || !self.writes.is_empty()
     }
 
     /// Captures the registers (not memory), for [`Self::restore_registers`].
@@ -2577,7 +2673,20 @@ impl Cpu {
         })
     }
 
+    #[inline]
     fn read(&self, addr: u16) -> u8 {
+        if is_register_page(addr >> 8) {
+            return self.read_register_space(addr);
+        }
+        let resolved = normalize_cpu_addr(addr);
+        let value = self.memory[usize::from(resolved)];
+        let _ = self.observe_bus_access(resolved, value, CpuBusAccessKind::Read);
+        value
+    }
+
+    /// [`Self::read`] in `$2000-$5FFF`, where some registers act on reads.
+    #[inline(never)]
+    fn read_register_space(&self, addr: u16) -> u8 {
         let resolved = normalize_cpu_addr(addr);
         // Track MMIO reads unconditionally so apply_cpu_reads can fire side-effects
         // ($2002 VBlank clear, $2007 PPU data, $4015 APU status, $4016/$4017 controllers)
@@ -3049,11 +3158,14 @@ impl Cpu {
         let next_cycle = self.bus_cycle.get().saturating_add(1);
         self.bus_cycle.set(next_cycle);
         if self.trace_enabled {
-            self.bus_trace
-                .borrow_mut()
-                .push(CpuBusAccess { addr, value, kind });
+            self.trace_bus_access(CpuBusAccess { addr, value, kind });
         }
         next_cycle
+    }
+
+    #[cold]
+    fn trace_bus_access(&self, access: CpuBusAccess) {
+        self.bus_trace.borrow_mut().push(access);
     }
 
     fn pad_microphase_to_cycle_count(&self, pc: u16, cycles: u8) {
@@ -3234,6 +3346,80 @@ mod tests {
 #[cfg(test)]
 mod tests_format {
     use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// Soundness of the core's lazy register image: every opcode that
+        /// reads `$2000-$5FFF`, or writes `$4014`, from any registers and
+        /// operands was predicted by `next_may_access_registers`.
+        #[test]
+        fn register_access_prediction_is_sound(
+            pc in proptest::prop_oneof![
+                0x8000_u16..=0xFFFF,
+                0x1FF8_u16..=0x2008,
+                0x5FF8_u16..=0x6008,
+            ],
+            registers in proptest::prelude::any::<[u8; 5]>(),
+            low in proptest::prelude::any::<u8>(),
+            high in proptest::prop_oneof![
+                proptest::prelude::any::<u8>(),
+                0x1E_u8..=0x21,
+                0x3F_u8..=0x41,
+                0x5E_u8..=0x61,
+            ],
+        ) {
+            let [a, x, y, sp, status] = registers;
+            for opcode in 0..=u8::MAX {
+                let mut cpu = Cpu::new(pc);
+                cpu.set_trace_enabled(true);
+                // Zero page holds pointers into page `high` at every offset,
+                // odd and even alike.
+                cpu.memory[..0x100].fill(high);
+                cpu.memory[usize::from(low)] = low;
+                cpu.restore_registers(CpuRegisters { pc, a, x, y, sp, status });
+                for (offset, byte) in (0_u16..).zip([opcode, low, high]) {
+                    cpu.write_byte(pc.wrapping_add(offset), byte);
+                }
+                let predicted = cpu.next_may_access_registers();
+                if cpu.step_with_trace_and_cycles().is_err() {
+                    continue;
+                }
+                let mut trace = Vec::new();
+                cpu.swap_bus_trace(&mut trace);
+                let touched = trace.iter().any(|access| match access.kind {
+                    CpuBusAccessKind::Write => access.addr == 0x4014,
+                    _ => (0x2000..=0x5FFF).contains(&access.addr),
+                });
+                proptest::prop_assert!(
+                    predicted || !touched,
+                    "opcode {:02X} at {:04X}: {:?}", opcode, pc, trace
+                );
+            }
+        }
+    }
+
+    /// The prediction is worth having: code that stays in RAM and ROM is
+    /// not flagged.
+    #[test]
+    fn plain_code_is_not_predicted_to_access_registers() {
+        for bytes in [
+            [0xA9, 0x20, 0x20], // LDA #
+            [0xA5, 0x20, 0x20], // LDA zp
+            [0xBD, 0x00, 0x03], // LDA $0300,X
+            [0x9D, 0x00, 0x60], // STA $6000,X
+            [0x4C, 0x02, 0x20], // JMP: only moves PC
+            [0xB1, 0x40, 0x20], // LDA ($40),Y with a pointer to $0000
+            [0xD0, 0x20, 0x20], // BNE
+        ] {
+            let mut cpu = Cpu::new(0x8000);
+            cpu.load_bytes(0x8000, &bytes);
+            assert!(!cpu.next_may_access_registers(), "{bytes:02X?}");
+        }
+        let mut cpu = Cpu::new(0x8000);
+        cpu.load_bytes(0x8000, &[0xAD, 0x02, 0x20]);
+        assert!(cpu.next_may_access_registers());
+    }
 
     #[test]
     fn format_trace_covers_padding_paths() {

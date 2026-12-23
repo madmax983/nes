@@ -576,6 +576,26 @@ impl Mmc3 {
         first == 0 || next(first, false) == 0
     }
 
+    /// How many of the next PPU dots leave [`Self::irq_pending`] unchanged
+    /// while the CPU touches neither the mapper nor the PPU (ADR 0018).
+    ///
+    /// Counter clocks are at least `A12_FILTER_DOTS + 1` dots apart (the
+    /// filter wants that many low dots, then a high one), so if the flag
+    /// needs `m` clocks to rise, `m - 1` such gaps are safe.
+    #[must_use]
+    pub fn irq_quiet_dots(&self) -> u32 {
+        if !self.irq_enabled || self.irq_pending {
+            return u32::MAX;
+        }
+        // Clocks after the next one before the counter can read zero.
+        let clocks_after_next = if self.irq_counter == 0 || self.irq_reload {
+            self.irq_latch
+        } else {
+            self.irq_counter - 1
+        };
+        u32::from(clocks_after_next) * (u32::from(A12_FILTER_DOTS) + 1)
+    }
+
     /// Selects MMC3A-style ("alternate") IRQ behavior; see `alt_irq`.
     pub fn set_alt_irq(&mut self, alt: bool) {
         self.alt_irq = alt;
@@ -1244,6 +1264,44 @@ mod more_tests {
             m.clock_irq_counter(); // latch 0: reload to 0
             assert_eq!(m.irq_pending(), fires, "alt={alt}");
         }
+    }
+
+    /// Soundness of the core's deferred dots: the IRQ flag never moves
+    /// inside `irq_quiet_dots`, for any pattern-table layout (some clock the
+    /// counter several times a line) and start position.
+    #[test]
+    fn irq_quiet_dots_hide_no_irq() {
+        let mut bounded = 0;
+        for ctrl in [0x00, 0x08, 0x10, 0x18, 0x20, 0x28] {
+            for (latch, reload) in [(0, true), (1, true), (7, true), (30, false)] {
+                for start in [0_u32, 3, 200, 256, 259, 330] {
+                    let mut m = Mmc3::new(8, 8);
+                    m.write_prg(0xC000, latch);
+                    m.write_prg(0xE001, 0);
+                    m.irq_counter = 5;
+                    m.irq_reload = reload;
+                    let mut quiet = 0;
+                    for position in start..start + 40 * 341 {
+                        quiet = m.irq_quiet_dots().max(quiet);
+                        let (line, dot) = (position / 341, position % 341);
+                        m.on_ppu_dot(line as u16, dot as u16, true, ctrl);
+                        if quiet > 0 {
+                            assert!(
+                                !m.irq_pending(),
+                                "ctrl {ctrl:02X} latch {latch} at {position}"
+                            );
+                            quiet -= 1;
+                        }
+                        if m.irq_pending() {
+                            bounded += 1;
+                            assert_eq!(m.irq_quiet_dots(), u32::MAX, "stays until acknowledged");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bounded > 50, "only {bounded} runs reached the IRQ");
     }
 
     /// Soundness of the core's poll-split gate: whenever `irq_may_rise_soon`
